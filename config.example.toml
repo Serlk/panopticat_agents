@@ -1,0 +1,25 @@
+default_mode = "BALANCED"
+max_parallel_tasks = 2
+max_review_iterations = 3
+task_timeout = 900
+max_output_size = 524288
+isolation_backend = "bubblewrap-systemd"
+network_policy = "offline-executor"
+dependency_policy = "offline"
+workspace_root = "~/.local/state/kimi-worker"
+log_retention = 7
+workspace_retention = 14
+require_user_approval = false
+model_preferences = ["kimi-code/kimi-for-coding"]
+quota_cooldown = 3600
+retry_base = 60
+[resource_limits]
+cpu_percent = 150
+memory_mb = 1536
+disk_mb = 256
+processes = 96
+snapshot_mb = 32
+
+[allowed_projects.demo]
+path = "~/.local/share/kimi-worker-demo"
+test = ["python3", "-m", "unittest", "discover", "-v"]

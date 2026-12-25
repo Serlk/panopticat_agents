@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+base="$HOME/.local/share/kimi-worker"
+case "${1:-status}" in
+  start|stop|restart|status|enable|disable) exec systemctl --user "$1" panopticat.service ;;
+  health) exec curl -q --noproxy '*' -fsS http://127.0.0.1:8765/health ;;
+  open) exec xdg-open http://127.0.0.1:8765/ ;;
+  pair) exec "$base/.venv/bin/python" -I "$base/entry.py" "$@" ;;
+  exec) exec /usr/bin/python3 -I "$base/observe.py" exec ;;
+  *) exec "$HOME/.local/bin/kimi-worker-admin" "$@" ;;
+esac

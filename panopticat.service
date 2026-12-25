@@ -1,0 +1,16 @@
+[Unit]
+Description=Panopticat Agent Control Center
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/kimi-worker/.venv/bin/python -I %h/.local/share/kimi-worker/entry.py service
+WorkingDirectory=%h/.local/share/kimi-worker
+Environment=PANOPTICAT_UNIT=1
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

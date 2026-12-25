@@ -1,0 +1,191 @@
+"""Small event records. No prompt, command line, reasoning, environment or transcript."""
+
+import hashlib
+import json
+import re
+import time
+from pathlib import Path
+
+from .policy import clean
+from .store_types import settings_defaults
+
+PHASE = {
+    "QUEUED": "TASK_QUEUED",
+    "RUNNING": "TASK_STARTED",
+    "COMPLETED": "TASK_COMPLETED",
+    "REVIEW_PENDING": "REVIEW_REQUESTED",
+    "FAILED": "TASK_FAILED",
+    "CANCELLED": "TASK_CANCELLED",
+    "APPROVED": "REVIEW_APPROVED",
+    "REJECTED": "REVIEW_REJECTED",
+    "CHANGES_REQUESTED": "CHANGES_REQUESTED",
+    "APPLIED": "INTEGRATION_COMPLETED",
+    "APPLYING": "INTEGRATION_STARTED",
+}
+
+
+def tag(value):
+    return hashlib.sha256(str(value).encode()).hexdigest()[:12] if value else None
+
+
+def public(value):
+    return re.sub(r"/(?:home|Users)/[^/\s]+", "~", clean(value, 1024))
+
+
+class Bus:
+    def schema(self):
+        self.db.executescript("""
+        CREATE TABLE IF NOT EXISTS events(event_id INTEGER PRIMARY KEY AUTOINCREMENT,timestamp REAL,source TEXT,agent_id TEXT,session_id TEXT,project_id TEXT,task_id TEXT,event_type TEXT,severity TEXT,sanitized_payload TEXT,correlation_id TEXT,schema_version INTEGER,dedupe TEXT UNIQUE);
+        CREATE TABLE IF NOT EXISTS registry(id TEXT PRIMARY KEY,root TEXT UNIQUE,info TEXT,archived INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS options(id INTEGER PRIMARY KEY,config TEXT);
+        CREATE TABLE IF NOT EXISTS units(unit TEXT PRIMARY KEY,task TEXT,started REAL);
+        CREATE TABLE IF NOT EXISTS heartbeat(pid INTEGER PRIMARY KEY,at REAL);
+        """)
+        self.db.execute(
+            "INSERT OR IGNORE INTO options VALUES(1,?)",
+            (json.dumps(settings_defaults),),
+        )
+
+    def options(self):
+        return json.loads(self.db.execute("SELECT config FROM options").fetchone()[0])
+
+    def emit(
+        self,
+        kind,
+        t=None,
+        *,
+        project=None,
+        source="worker",
+        agent=None,
+        sid=None,
+        level="info",
+        payload=None,
+        key=None,
+        at=None,
+    ):
+        t = t or {}
+        task = t.get("task_id")
+        if not agent:
+            agent = (t.get("owner", "kimi") + "-" + task[:8]) if task else source
+        if (
+            key
+            and self.db.execute(
+                "SELECT 1 FROM events WHERE dedupe=?", (key,)
+            ).fetchone()
+        ):
+            return
+        self.db.execute(
+            "INSERT OR IGNORE INTO events VALUES(NULL,?,?,?,?,?,?,?,?,?,?,1,?)",
+            (
+                at or time.time(),
+                source,
+                agent,
+                sid or tag(t.get("sid")),
+                project or t.get("project"),
+                task,
+                kind,
+                level,
+                json.dumps(payload or {}, ensure_ascii=False),
+                task or sid,
+                key,
+            ),
+        )
+
+    def changes(self, t, old):
+        if not old:
+            self.emit("TASK_CREATED", t, key=t["task_id"] + ":created", at=t["created"])
+        start = len(old["history"]) if old else 0
+        for n, (stamp, state, note) in enumerate(t["history"][start:], start):
+            key = t["task_id"] + ":" + str(n)
+            self.emit(
+                PHASE[state],
+                t,
+                at=stamp,
+                key=key,
+                level="error" if state == "FAILED" else "info",
+                payload={"status": state, "reason": t.get("reason")},
+            )
+            if state == "RUNNING":
+                self.emit("AGENT_STARTED", t, key=key + ":start")
+            if state in ("COMPLETED", "FAILED", "CANCELLED"):
+                self.emit("AGENT_IDLE", t, key=key + ":end")
+            if state == "FAILED":
+                self.emit(
+                    "FALLBACK_ACTIVATED",
+                    t,
+                    key=key + ":takeover",
+                    payload={"reason": t.get("reason")},
+                )
+                if t.get("reason") in ("quota", "policy_or_empty_result"):
+                    self.emit(
+                        "QUOTA_EXCEEDED"
+                        if t["reason"] == "quota"
+                        else "POLICY_WARNING",
+                        t,
+                        key=key + ":warning",
+                        level="warning",
+                    )
+            if state == "APPROVED" and (
+                t["mode"] == "SAFE"
+                or self.cfg.require_user_approval
+                or self.cfg.allowed_projects[t["project"]].require_user_approval
+            ):
+                self.emit("CONFIRMATION_REQUIRED", t, key=key + ":confirm")
+
+    def events(self, after=0, limit=100, latest=False):
+        rows = self.db.execute(
+            "SELECT * FROM events WHERE event_id>? ORDER BY event_id "
+            + ("DESC" if latest else "ASC")
+            + " LIMIT ?",
+            (after, limit),
+        )
+        result = []
+        for row in rows:
+            v = dict(row)
+            v.pop("dedupe")
+            v["sanitized_payload"] = json.loads(v["sanitized_payload"])
+            result.append(v)
+        return result
+
+    def register(self, root, project=None):
+        root = Path(root).resolve()
+        if not (root / ".git").is_dir() or (root / ".git").is_symlink():
+            return None
+        row = self.db.execute(
+            "SELECT id FROM registry WHERE root=?", (str(root),)
+        ).fetchone()
+        if row and (not project or row[0] == project):
+            return row[0]
+        if row:
+            self.db.execute(
+                "UPDATE registry SET id=? WHERE root=?", (project, str(root))
+            )
+            self.db.execute(
+                "UPDATE events SET project_id=? WHERE project_id=?", (project, row[0])
+            )
+            return project
+        pid = project or "watch-" + tag(root)
+        self.db.execute(
+            "INSERT OR IGNORE INTO registry(id,root,info) VALUES(?,?,?)",
+            (
+                pid,
+                str(root),
+                json.dumps(
+                    {
+                        "name": public(root.name),
+                        "description": "",
+                        "goals": "",
+                        "stage": "UNKNOWN",
+                        "milestones": [],
+                    }
+                ),
+            ),
+        )
+        self.emit("PROJECT_REGISTERED", project=pid, key="project:" + pid)
+        return pid
+
+    def archived(self, key):
+        row = self.db.execute(
+            "SELECT archived FROM registry WHERE id=?", (key,)
+        ).fetchone()
+        return bool(row and row[0])

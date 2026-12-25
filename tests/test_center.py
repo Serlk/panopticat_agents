@@ -1,0 +1,158 @@
+import json
+import os
+from pathlib import Path
+from unittest.mock import patch
+
+from worker import ipc
+from worker.observe import record
+from worker.server import build
+
+from .test_system import e as e  # noqa: PLC0414
+from .test_system import run
+
+
+@run
+async def test_rpc_and_registry(e):
+    sock = Path.home() / ".cache/codex-tmp" / ("test-" + str(os.getpid()) + ".sock")
+    e.daemon = True
+    with (
+        patch.object(ipc, "address", return_value=sock),
+        patch.object(Path, "cwd", return_value=e.cwd),
+    ):
+        async with await ipc.listen(e, sock, reload=False):
+            m = build(None)
+            r = await m.call_tool("kimi_health", {})
+            assert r[1]["project"]["decision"] == "allowed", r
+            args = {
+                "kind": "PreToolUse",
+                "id": "123",
+                "session": "abc",
+                "tool": "Bash",
+                "input": "fake-secret",
+            }
+            await ipc.call("observe", args)
+            await ipc.call("observe", args)
+            events = e.events()
+            assert "fake-secret" not in json.dumps(events)
+            assert len([r for r in events if r["session_id"]]) == 1
+            assert e.events(events[-1]["event_id"]) == []
+            assert e.options()["paused"] is False
+            assert sock.stat().st_mode & 0o777 == 0o600
+
+
+@run
+async def test_watch(e):
+    root = e.cwd.parent / "second"
+    root.mkdir()
+    (root / ".git").mkdir()
+    record(e, root, {"kind": "SessionStart", "session": "a"})
+    e.register(e.cwd, "demo")
+    assert len(list(e.db.execute("SELECT id FROM registry"))) == 2
+    assert len(e.cfg.allowed_projects) == 1
+
+
+@run
+async def test_http(e):
+    import httpx
+
+    from worker.center import ORIGIN, app_for
+
+    app = app_for(e)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url=ORIGIN
+    ) as c:
+        assert (await c.get("/api/monitor")).status_code == 401
+        assert (await c.get("/health", headers={"Host": "evil.com"})).status_code == 403
+        assert (
+            await c.post("/api/session", json={}, headers={"Origin": "http://evil"})
+        ).status_code == 403
+        c.headers["Origin"] = ORIGIN
+        reg = (await c.post("/api/session", json={})).json()
+        e.pair({"code": reg["code"], "role": "read"})
+        assert (await c.get("/api/monitor")).json()["projects"][0]["id"] == "demo"
+        assert (
+            await c.post("/api/control", json={"action": "paused", "value": True})
+        ).status_code == 403
+        c.cookies.clear()
+        reg = (await c.post("/api/session", json={})).json()
+        e.pair({"code": reg["code"], "role": "control"})
+        c.headers["x-csrf"] = (await c.post("/api/session", json={})).json()["csrf"]
+        assert (
+            await c.post("/api/control", json={"action": "paused", "value": True})
+        ).status_code == 200
+        assert e.options()["paused"]
+        assert (
+            await c.post("/api/control", json={"action": "approve"})
+        ).status_code == 422
+        assert (
+            await c.post("/api/control", json={"action": "mode", "value": "x" * 9000})
+        ).status_code == 413
+        assert (
+            await c.post("/api/control", json={"action": "parallel", "value": 100})
+        ).status_code == 409
+        assert "Content-Security-Policy" in (await c.get("/health")).headers
+
+
+@run
+async def test_mcp_restart(e):
+    import asyncio
+
+    from worker import runtime
+
+    from .test_system import job
+
+    sock = Path.home() / ".cache/codex-tmp" / ("restart-" + str(os.getpid()) + ".sock")
+    e.daemon = True
+    release = asyncio.Event()
+
+    async def simulated(*a):
+        await release.wait()
+        return "s", {"summary": "result"}, 1
+
+    with (
+        patch.object(ipc, "address", return_value=sock),
+        patch.object(Path, "cwd", return_value=e.cwd),
+        patch.object(runtime, "invoke", simulated),
+    ):
+        async with await ipc.listen(e, sock, reload=False):
+            m = build(None)
+            async with m._mcp_server.lifespan(m._mcp_server):
+                out = await m.call_tool("kimi_analyze", {"job": job().model_dump()})
+                i = out[1]["task_id"]
+            await asyncio.sleep(0.2)
+            assert e.task(i)["status"] == "RUNNING"
+            release.set()
+            await e.live[i]
+            second = build(None)
+            assert (await second.call_tool("kimi_status", {"task_id": i}))[1][
+                "status"
+            ] == "COMPLETED"
+            assert (await second.call_tool("kimi_collect", {}))[1]["result"][0][
+                "task_id"
+            ] == i
+
+
+@run
+async def test_reconcile_and_priority(e):
+    from worker.center import Action, perform
+    from worker.engine import Engine
+    from worker.store import move
+
+    from .test_system import job
+
+    perform(e, Action(action="paused", value=True))
+    i = e.submit(job())["task_id"]
+    await e.close()
+    perform(e, Action(action="priority", id=i, value=3))
+    t = e.task(i)
+    assert t["priority"] == 3
+    move(t, "RUNNING")
+    e.save(t)
+    other = Engine(e.cfg, e.cwd)
+    await ipc.reconcile(other)
+    assert other.task(i)["status"] == "FAILED" and other.task(i)["owner"] == "codex"
+    with e.lock("orchestrator"):
+        import pytest
+
+        with pytest.raises(ValueError, match="busy"), other.lock("orchestrator"):
+            raise AssertionError

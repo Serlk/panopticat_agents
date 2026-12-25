@@ -1,0 +1,394 @@
+"""Loopback-only monitoring and a narrow, authenticated control plane."""
+
+import asyncio
+import json
+import secrets
+import time
+from pathlib import Path
+from typing import Literal
+
+import psutil
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import Field
+
+from . import trees
+from .engine import Job, compact
+from .events import public, tag
+from .policy import Strict, load, require
+
+HOST = "127.0.0.1:8765"
+ORIGIN = "http://" + HOST
+COOKIE = "pc_session"
+
+
+class Action(Strict):
+    action: Literal[
+        "paused",
+        "pause_kimi",
+        "force_codex",
+        "parallel",
+        "mode",
+        "cancel",
+        "retry",
+        "priority",
+        "archive",
+        "project",
+        "logout",
+    ]
+    id: str = Field(default="", max_length=64)
+    value: bool | int | str | None = None
+    description: str = Field(default="", max_length=500)
+    goals: str = Field(default="", max_length=500)
+    stage: str = Field(default="", max_length=60)
+    milestones: list[str] = Field(default_factory=list, max_length=20)
+
+
+class Access:
+    def __init__(self):
+        self.sessions = {}
+
+    def new(self):
+        now = time.time()
+        self.sessions = {k: v for k, v in self.sessions.items() if v["expires"] > now}
+        if len(self.sessions) >= 64:
+            raise HTTPException(429)
+        cookie = secrets.token_urlsafe(32)
+        self.sessions[cookie] = {
+            "role": "pending",
+            "code": secrets.token_hex(5),
+            "expires": now + 180,
+            "csrf": secrets.token_urlsafe(24),
+        }
+        return cookie
+
+    def pair(self, args):
+        require(args["role"] in ("read", "control"), "role")
+        for value in self.sessions.values():
+            if (
+                value["role"] == "pending"
+                and value["expires"] > time.time()
+                and secrets.compare_digest(value["code"], args["code"])
+            ):
+                value.update(
+                    role=args["role"], expires=time.time() + 3600 * 12, code=""
+                )
+                return True
+        raise ValueError("invalid code")
+
+    def check(self, r, write=False):
+        entry = self.sessions.get(r.cookies.get(COOKIE))
+        if not entry or entry["expires"] < time.time() or entry["role"] == "pending":
+            raise HTTPException(401)
+        if write and (
+            entry["role"] != "control"
+            or not secrets.compare_digest(r.headers.get("x-csrf", ""), entry["csrf"])
+        ):
+            raise HTTPException(403)
+        return entry
+
+
+def projects(records, cfg):
+    data = []
+    for row in records:
+        pid = row["id"]
+        root = Path(row["root"])
+        try:
+            head = trees.head(root)
+            branch = trees.branch(root).removeprefix("refs/heads/")
+        except (ValueError, OSError):
+            head = branch = "UNKNOWN"
+        p = cfg.allowed_projects.get(pid)
+        data.append(
+            dict(
+                id=pid,
+                **json.loads(row["info"]),
+                root=public(root),
+                branch=public(branch),
+                revision=head,
+                archived=bool(row["archived"]),
+                allowed=bool(p and Path(p.path).expanduser() == root),
+                safe=bool(p and p.safe_only),
+            )
+        )
+    return data
+
+
+def perform(e, a):
+    key = a.action
+    v = a.value
+    if key in {"paused", "pause_kimi", "force_codex", "mode", "parallel"}:
+        control = e.options()
+        if key == "mode":
+            require(v in ("SAFE", "BALANCED", "AGGRESSIVE"), "mode")
+        elif key == "parallel":
+            require(type(v) is int and 1 <= v <= e.cfg.max_parallel_tasks, "capacity")
+        else:
+            require(type(v) is bool, "boolean required")
+        control[key] = v
+        e.db.execute("UPDATE options SET config=? WHERE id=1", (json.dumps(control),))
+        e.event.set()
+    elif key in ("archive", "project"):
+        row = e.db.execute("SELECT info FROM registry WHERE id=?", (a.id,)).fetchone()
+        require(row, "project")
+        if key == "archive":
+            require(type(v) is bool, "boolean required")
+            e.db.execute("UPDATE registry SET archived=? WHERE id=?", (v, a.id))
+        else:
+            info = json.loads(row[0])
+            info.update(
+                description=public(a.description),
+                goals=public(a.goals),
+                stage=public(a.stage),
+                milestones=[public(item)[:100] for item in a.milestones],
+            )
+            e.db.execute(
+                "UPDATE registry SET info=? WHERE id=?", (json.dumps(info), a.id)
+            )
+    elif key == "cancel":
+        e.cancel(a.id)
+    elif key == "priority":
+        e.task(a.id)
+        with e.lock(a.id):
+            t = e.task(a.id)
+            require(
+                t["status"] == "QUEUED" and type(v) is int and -5 <= v <= 5,
+                "only queued",
+            )
+            t["priority"] = v
+            e.save(t)
+            e.event.set()
+    elif key == "retry":
+        e.task(a.id)
+        with e.lock(a.id):
+            t = e.task(a.id)
+            require(
+                t["status"] in ("FAILED", "CANCELLED")
+                and t.get("base_hash") == t.get("result_revision")
+                and not t.get("retry_id")
+                and e.availability()["state"] == "CLOSED",
+                "preserve partial work",
+            )
+            require(
+                trees.head(e.project(t["project"]).root) == t["base_revision"],
+                "base changed",
+            )
+            job = Job(**{k: t[k] for k in Job.model_fields})
+            replacement = e.submit(job)
+            t["retry_id"] = replacement["task_id"]
+            e.save(t)
+    else:
+        raise ValueError("not allowed")
+
+
+def view(t):
+    return {
+        **compact(t),
+        "summary": public(t.get("summary", ""))[:300],
+        "title": public(t["task"])[:160],
+        "model": t["model"],
+        "session": tag(t.get("sid")),
+        "kind": t["kind"],
+        "created": t["created"],
+        "updated": t["updated"],
+        "history": [h[:2] for h in t["history"]],
+        "tests": [{"exit": x["exit"], "at": x["at"]} for x in t["tests"]],
+        "priority": t.get("priority", 0),
+        "artifacts": t.get("artifact_count", 0),
+        "inBytes": t["input_bytes"],
+        "outBytes": t["output_bytes"],
+        "reviewed": t.get("reviewed"),
+        "changed": [public(f) for f in t.get("changed", [])],
+        "retry": t.get("retry_id"),
+    }
+
+
+def app_for(e, frontend=None, live=False):
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    auth = Access()
+    e.pair = auth.pair
+    cached = [0, []]
+
+    @app.middleware("http")
+    async def guard(r, call_next):
+        h = r.headers
+        if (
+            h.get("host") != HOST
+            or h.get("origin", ORIGIN) != ORIGIN
+            or h.get("sec-fetch-site", "none") not in ("same-origin", "none")
+        ):
+            return Response(status_code=403)
+        if r.method not in ("GET", "POST", "HEAD"):
+            return Response(status_code=405)
+        if r.method == "POST":
+            if h.get("origin") != ORIGIN or h.get("content-type") != "application/json":
+                return Response(status_code=403)
+            if (
+                "transfer-encoding" in h
+                or not h.get("content-length", "").isdigit()
+                or int(h["content-length"]) > 8192
+            ):
+                return Response(status_code=413)
+            if len(await r.body()) > 8192:
+                return Response(status_code=413)
+        response = await call_next(r)
+        response.headers.update(
+            {
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+                "X-Frame-Options": "DENY",
+                "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'none'",
+            }
+        )
+        return response
+
+    @app.exception_handler(Exception)
+    async def fail(r, exc):
+        return JSONResponse({"error": "operation refused"}, status_code=409)
+
+    @app.get("/health")
+    async def health():
+        return {"ok": True}
+
+    @app.post("/api/session")
+    async def session(r: Request, response: Response):
+        cookie = r.cookies.get(COOKIE)
+        entry = auth.sessions.get(cookie)
+        if not entry or entry["expires"] < time.time():
+            cookie = auth.new()
+            entry = auth.sessions[cookie]
+            response.set_cookie(
+                COOKIE,
+                cookie,
+                httponly=True,
+                samesite="strict",
+                max_age=43200,
+                path="/api",
+            )
+        return {
+            "role": entry["role"],
+            "code": entry["code"],
+            "csrf": entry["csrf"] if entry["role"] == "control" else None,
+        }
+
+    @app.get("/api/monitor")
+    async def dashboard(r: Request):
+        auth.check(r)
+        if live:
+            cfg = load()
+            require(cfg.state == e.root, "state changed")
+            e.cfg = cfg
+        now = time.time()
+        for pid, p in e.cfg.allowed_projects.items():
+            try:
+                e.register(p.root, pid)
+            except (ValueError, OSError):
+                pass
+        if now - cached[0] > 8:
+            records = []
+            for row in list(e.db.execute("SELECT * FROM registry")):
+                records.append(dict(row))
+            # Git metadata reads are bounded and kept off the worker event loop.
+            cached[:] = [now, await asyncio.to_thread(projects, records, e.cfg)]
+        units = list(e.db.execute("SELECT task,started FROM units"))
+        mem = psutil.virtual_memory()
+        last = e.db.execute(
+            "SELECT at FROM heartbeat ORDER BY at DESC LIMIT 1"
+        ).fetchone()
+        return {
+            "projects": cached[1],
+            "tasks": [view(t) for t in e.all() if not t.get("cleaned")],
+            "events": e.events(latest=True, limit=120),
+            "breaker": e.availability(),
+            "controls": e.options(),
+            "max": e.cfg.max_parallel_tasks,
+            "mode": e.cfg.default_mode,
+            "heart": last[0] if last else None,
+            "units": [dict(u) for u in units],
+            "cpu": psutil.cpu_percent(),
+            "ram": mem.percent,
+            "mem_total": mem.total,
+            "calls": dict(e.db.execute("SELECT name,n FROM counters")).get(
+                "mcp_calls", 0
+            ),
+        }
+
+    @app.get("/api/review/{i}")
+    async def review(i: str, r: Request, offset: int = 0):
+        auth.check(r)
+        if offset < 0:
+            raise HTTPException(400)
+        e.task(i)
+        with e.lock(i):
+            t = e.task(i)
+            report = e.report(t)
+            diff = ""
+            if t.get("result_revision"):
+                a, b = e.data(t)
+                diff = "".join(trees.review(a, b))
+            # Viewing a diff here never advances the Codex review cursor.
+            return {
+                "task": public(t["task"]),
+                "criteria": [public(x) for x in t["criteria"]],
+                "history": [[h[0], h[1], public(h[2])] for h in t["history"]],
+                "claims": {k: public(v) for k, v in report["untrusted_claims"].items()},
+                "diff": public(diff[offset : offset + 1000]),
+                "next": offset + 1000 if len(diff) > offset + 1000 else None,
+                "tests": [
+                    {k: x[k] for k in ("at", "exit", "revision")}
+                    for x in t["tests"][-8:]
+                ],
+                "workspace": "task/" + i,
+                "files": {
+                    k: [public(f) for f in report.get("files_" + k, [])]
+                    for k in ("created", "modified", "deleted")
+                },
+            }
+
+    @app.get("/api/events")
+    async def stream(r: Request, after: int = 0):
+        entry = auth.check(r)
+        start = int(r.headers.get("last-event-id", str(after)))
+
+        async def generate():
+            pos = start
+            while entry["expires"] > time.time() and not await r.is_disconnected():
+                rows = e.events(pos)
+                for row in rows:
+                    pos = row["event_id"]
+                    yield f"id: {pos}\ndata: {json.dumps(row)}\n\n"
+                if not rows:
+                    yield ": heartbeat\n\n"
+                    await asyncio.sleep(2)
+
+        return StreamingResponse(generate(), media_type="text/event-stream")
+
+    @app.post("/api/control")
+    async def control(a: Action, r: Request):
+        session = auth.check(r, True)
+        try:
+            if a.action == "logout":
+                session["expires"] = 0
+            else:
+                perform(e, a)
+        except (ValueError, KeyError, OSError):
+            e.emit(
+                "CONTROL_REFUSED",
+                source="web",
+                level="warning",
+                payload={"action": a.action},
+            )
+            raise HTTPException(409, "policy or task state prevents action") from None
+        e.emit(
+            "CONTROL_ACTION",
+            source="web",
+            payload={"action": a.action, "target": tag(a.id)},
+        )
+        cached[0] = 0
+        return {"ok": True}
+
+    if frontend and frontend.is_dir():
+        app.mount("/", StaticFiles(directory=frontend, html=True), name="ui")
+    return app
