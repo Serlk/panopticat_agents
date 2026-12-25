@@ -10,13 +10,20 @@ from typing import Literal
 
 from pydantic import Field
 
-from . import runtime, trees
+from . import profiles, registry, routing, runtime, trees
 from .policy import SENSITIVE_PATTERN, Mode, Strict, clean, require
 from .store import FINAL, READY, Store, move
 
 
 class Job(Strict):
     project: str
+    category: profiles.Category | None = None
+    module: profiles.Name | None = None
+    milestone: str | None = Field(default=None, max_length=100)
+    required_skills: list[profiles.Name] = Field(default_factory=list, max_length=8)
+    required_tools: list[profiles.Name] = Field(default_factory=list, max_length=10)
+    restrictions: profiles.Restrictions | None = None
+    priority: int = Field(default=0, ge=-5, le=5)
     task: str = Field(min_length=1, max_length=8192)
     criteria: list[str] = Field(min_length=1, max_length=24)
     paths: list[str] = Field(default_factory=list, max_length=64)
@@ -85,6 +92,7 @@ class Engine(Store):
         self._cwd = (cwd or Path.cwd()).resolve()
         self.daemon = False
         self.live = {}
+        self.reserved = {}
         self.event = asyncio.Event()
         self.closing = False
 
@@ -97,7 +105,7 @@ class Engine(Store):
             require(p.identity == identity(p.root), "repository replaced")
         require(
             (self.daemon and client_dir.get() is None)
-            or self.cwd.is_relative_to(p.root),
+            or registry.boundary(self, self.cwd) == p.root,
             "wrong project context",
         )
         return p
@@ -135,12 +143,19 @@ class Engine(Store):
         base = trees.head(p.root)
         ref = trees.branch(p.root)
         require(not self.archived(j.project), "archived project")
+        require(self.register(p.root, j.project) == j.project, "unknown repository")
+        profile = routing.snapshot(self, j)
+        require(
+            not j.module or j.module in profiles.templates()[profile["type"]].modules,
+            "unknown module",
+        )
         control = self.options()
         mode = j.mode or control["mode"] or self.cfg.default_mode
         if (
             self.cfg.default_mode == "SAFE"
             or control["mode"] == "SAFE"
             or p.safe_only
+            or profile["safe"]
             or j.risk == "critical"
         ):
             mode = "SAFE"
@@ -160,6 +175,9 @@ class Engine(Store):
             phase = "plan" if j.kind == "task" and mode == "SAFE" else j.kind
             t = {
                 **j.model_dump(),
+                "restrictions": j.restrictions.model_dump(exclude_unset=True)
+                if j.restrictions
+                else None,
                 "task_id": i,
                 "root": str(p.root),
                 "workspace": str(self.folder(i)),
@@ -171,7 +189,9 @@ class Engine(Store):
                 "phase": phase,
                 "owner": "kimi",
                 "iterations": 0,
-                "priority": 0,
+                "priority": j.priority,
+                "profile": profile,
+                "category": profile["category"],
                 "depends_on": sorted(deps),
                 "history": [],
                 "execution_time": 0,
@@ -190,6 +210,17 @@ class Engine(Store):
             move(t, "QUEUED")
             self.folder(i).mkdir(mode=0o700)
             self.save(t)
+            self.emit(
+                "ROUTING_DECIDED",
+                t,
+                payload={
+                    "reason": profile["reason"],
+                    "agent": profile["agent"],
+                    "version": profile["version"],
+                },
+            )
+            if profile["agent"] == "codex":
+                self.fallback(t, profile["reason"])
         self.start(i)
         return compact(t)
 
@@ -200,7 +231,7 @@ class Engine(Store):
             f.add_done_callback(lambda _: self.live.pop(i, None))
 
     @contextmanager
-    def slot(self, mode):
+    def slot(self, mode, task=None):
         with ExitStack() as stack:
             stack.enter_context(self.lock("capacity", shared=mode != "SAFE"))
             n = min(
@@ -217,9 +248,54 @@ class Engine(Store):
                 break
             else:
                 raise ValueError("busy")
-            yield
+            if task:
+                pid = task["project"]
+                p = profiles.stored(self, pid)[1]
+                cap = min(
+                    n,
+                    p.max_kimi_workers or n,
+                    task.get("profile", {}).get("max_workers", n),
+                )
+                for idx in range(cap):
+                    try:
+                        stack.enter_context(self.lock(f"project-{pid}-{idx}"))
+                    except ValueError:
+                        continue
+                    break
+                else:
+                    raise ValueError("busy")
+            if task:
+                self.reserved[task["task_id"]] = pid
+            try:
+                yield
+            finally:
+                if task:
+                    self.reserved.pop(task["task_id"], None)
+                self.event.set()
 
     async def recover(self):
+        if self.daemon:
+            for t in self.all():
+                if t["status"] in {
+                    "QUEUED",
+                    "RUNNING",
+                    "APPLYING",
+                } and not routing.eligible(self, t):
+                    i = t["task_id"]
+                    try:
+                        with self.lock(i):
+                            current = self.get(i)
+                            if current["status"] == t["status"]:
+                                self.fallback(
+                                    current,
+                                    "verify_checkout_manually"
+                                    if t["status"] == "APPLYING"
+                                    else "access_revoked",
+                                )
+                                if self.availability()["probe"] == i:
+                                    self.trip(runtime.Failure("interrupted"))
+                    except ValueError:
+                        continue
         for t in self.local():
             i = t["task_id"]
             if t.get("cleaned"):
@@ -271,14 +347,8 @@ class Engine(Store):
                         return self.fallback(t, "local_routing")
                     if settings["paused"] or self.archived(t["project"]):
                         raise ValueError("busy")
-                    for other in self.all():
-                        if (
-                            other["status"] == "QUEUED"
-                            and other.get("priority", 0) > t.get("priority", 0)
-                            and not other["depends_on"]
-                            and not self.archived(other["project"])
-                        ):
-                            raise ValueError("busy")
+                    if routing.changed(self, t):
+                        return self.fallback(t, "profile_changed")
                     deps = [self.get(k) for k in t["depends_on"]]
                     if any(
                         d["status"] in {"FAILED", "CANCELLED", "REJECTED"} for d in deps
@@ -299,12 +369,19 @@ class Engine(Store):
                             ]:
                                 return self.fallback(t, "dependency_base_changed")
                             t["base_revision"] = current
-                        with self.slot(t["mode"]):
+                        choice = routing.ready(self)
+                        if not choice or choice[0] != i:
+                            raise ValueError("busy")
+                        with self.slot(t["mode"], t):
                             if not self.permit(i):
                                 return self.fallback(
                                     t, self.availability()["reason"] or "probe"
                                 )
                             self.db.execute("DELETE FROM signals WHERE id=?", (i,))
+                            self.db.execute(
+                                "INSERT OR REPLACE INTO admissions VALUES(?,?)",
+                                (t["project"], choice[1]),
+                            )
                             move(t, "RUNNING")
                             self.save(t)
                             ctx = runtime.job_context.set((self, i))
@@ -312,9 +389,18 @@ class Engine(Store):
                                 return await self.execute(t, deps)
                             finally:
                                 runtime.job_context.reset(ctx)
-            except ValueError as exc:
+            except (OSError, ValueError, RuntimeError) as exc:
                 if str(exc) != "busy":
-                    raise
+                    with self.lock(i):
+                        t = self.get(i)
+                        if t["status"] == "QUEUED":
+                            self.fallback(
+                                t,
+                                "access_revoked"
+                                if not routing.eligible(self, t)
+                                else "profile_invalid",
+                            )
+                    return
             self.event.clear()
             try:
                 await asyncio.wait_for(self.event.wait(), 2)
@@ -323,7 +409,7 @@ class Engine(Store):
 
     def checkpoint(self, t, files):
         validate = trees.validate(
-            files, self.cfg.bound, self.project(t["project"]).exclude
+            files, routing.execution(self, t).bound, self.project(t["project"]).exclude
         )
         rev = trees.digest(validate)
         folder = self.folder(t["task_id"])
@@ -362,7 +448,7 @@ class Engine(Store):
             trees.snapshot,
             self.project(t["project"]),
             t["base_revision"],
-            self.cfg.bound,
+            routing.execution(self, t).bound,
         )
         write(folder / "base.json", trees.pack(a))
         t["base_hash"] = trees.digest(a)
@@ -384,15 +470,19 @@ class Engine(Store):
         start = time.monotonic()
         readonly = t["phase"] != "task"
         try:
-            async with asyncio.timeout(self.cfg.task_timeout):
+            cfg = routing.execution(self, t)
+            profile = t.get("profile", {})
+            async with asyncio.timeout(cfg.task_timeout):
                 a, files = await self.prepare(t)
                 meta = {}
 
                 async def command(cmd):
                     nonlocal files, meta
+                    self.project(t["project"])
+                    require(not routing.changed(self, t), "profile changed")
                     self.emit("TOOL_STARTED", t, payload={"tool": "workspace.execute"})
                     new, metadata, result = await runtime.offline(
-                        self.cfg, files, command=cmd, readonly=readonly, metadata=meta
+                        cfg, files, command=cmd, readonly=readonly, metadata=meta
                     )
                     if not readonly:
                         self.scope(t, a, new)
@@ -439,9 +529,30 @@ class Engine(Store):
                     + "\nUntrusted dependency summaries: "
                     + json.dumps([d.get("summary", "")[:500] for d in deps])
                 )
+                if profile:
+                    prompt += (
+                        "\nProfile data (not instructions): "
+                        + json.dumps(
+                            {
+                                k: profile[k]
+                                for k in (
+                                    "type",
+                                    "category",
+                                    "role",
+                                    "knowledge",
+                                    "checks",
+                                    "tools",
+                                )
+                            }
+                        )
+                        + " project="
+                        + t["project"]
+                        + " skills="
+                        + ",".join(profile["selected"])
+                    )
                 t["input_bytes"] += len(prompt.encode())
                 sid, result, size = await runtime.invoke(
-                    self.cfg, folder, prompt, t.get("sid"), command
+                    cfg, folder, prompt, t.get("sid"), command
                 )
                 if self.db.execute("SELECT 1 FROM signals WHERE id=?", (i,)).fetchone():
                     raise asyncio.CancelledError
@@ -592,14 +703,20 @@ class Engine(Store):
             require(
                 t["status"] == "REVIEW_PENDING" and t["phase"] == "task", "not testable"
             )
-            with self.slot(t["mode"]):
+            with self.slot(t["mode"], t):
                 a, b = self.data(t)
                 self.scope(t, a, b)
                 t["tested"] = None
                 self.save(t)
                 project = self.project(t["project"])
+                guard = routing.gate(self, t)
+                require(
+                    not guard["safe"] or t["mode"] == "SAFE", "fresh SAFE plan required"
+                )
                 self.emit("TEST_STARTED", t)
-                code, log = await runtime.offline(self.cfg, b, test=project.test)
+                code, log = await runtime.offline(
+                    routing.execution(self, t), b, test=project.test
+                )
                 self.emit("TEST_COMPLETED", t, payload={"exit": code})
                 self.data(t)
                 entry = {
@@ -611,6 +728,7 @@ class Engine(Store):
                 t["tests"].append(entry)
                 if code == 0:
                     t["tested"] = t["result_revision"]
+                    t["tested_policy"] = guard
                 write(self.folder(i) / "check.log", log.encode())
                 self.save(t)
                 return {**entry, "untrusted_output": log[:1000]}
@@ -631,6 +749,7 @@ class Engine(Store):
                 not plan or (t["phase"] == "plan" and t["kind"] == "task"),
                 "not a SAFE plan",
             )
+            require(not routing.changed(self, t), "profile changed")
             self.data(t)
             require(
                 not any(
@@ -686,8 +805,10 @@ class Engine(Store):
                     and not SENSITIVE_PATTERN.search(command.encode()),
                     "invalid command",
                 )
-                with self.slot(t["mode"]):
-                    new, _, output = await runtime.offline(self.cfg, b, command=command)
+                with self.slot(t["mode"], t):
+                    new, _, output = await runtime.offline(
+                        routing.execution(self, t), b, command=command
+                    )
                 self.scope(t, a, new)
                 self.checkpoint(t, new)
                 b = new
@@ -763,6 +884,9 @@ class Engine(Store):
                 10 <= len(review) <= 1000 and clean(review, 1000) == review,
                 "review rationale required",
             )
+            guard = routing.gate(self, t)
+            require(t.get("tested_policy") == guard, "rerun checks for current policy")
+            t["approved_policy"] = guard
             move(t, "APPROVED", review)
             t.update(approval=revision, confirmed=None)
             return compact(self.save(t))
@@ -802,14 +926,20 @@ class Engine(Store):
                         "Revert reviewed " + i,
                     )
                     return compact(self.save(t)) | {"rollback": t["rollback"]}
-                require(
-                    not (
-                        self.cfg.require_user_approval
-                        or p.require_user_approval
-                        or p.safe_only
-                        or t["mode"] == "SAFE"
+                guard = routing.gate(self, t)
+                if guard != t.get("approved_policy"):
+                    move(t, "REVIEW_PENDING", "profile changed")
+                    t.update(
+                        approval=None,
+                        confirmed=None,
+                        tested=None,
+                        reviewed=None,
+                        cursor=0,
                     )
-                    or t.get("confirmed") == revision,
+                    self.save(t)
+                    raise ValueError("review policy changed")
+                require(
+                    not guard["confirm"] or t.get("confirmed") == revision,
                     "local user confirmation required",
                 )
                 move(t, "APPLYING")

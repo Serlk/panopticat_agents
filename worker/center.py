@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
-from . import board, discovery, limits, trees
+from . import board, discovery, limits, profile_api, profiles, trees
 from .admin import identity
 from .engine import Job, compact
 from .events import public, tag
@@ -27,6 +27,7 @@ COOKIE = "pc_session"
 
 class Action(Strict):
     action: Literal[
+        "project_pause",
         "card_create",
         "card_update",
         "card_dispatch",
@@ -134,7 +135,12 @@ def projects(records, cfg):
 def perform(e, a):
     key = a.action
     v = a.value
-    if key in ("card_create", "card_update"):
+    if key == "project_pause":
+        require(type(v) is bool and not e.archived(a.id), "project pause")
+        profile_api.stage(
+            e, a.id, "PAUSED" if v else "ACTIVE_DEVELOPMENT", a.version, "web"
+        )
+    elif key in ("card_create", "card_update"):
         board.edit(e, a)
     elif key == "card_dispatch":
         board.dispatch(e, a)
@@ -154,13 +160,23 @@ def perform(e, a):
         require(row, "project")
         if key == "archive":
             require(type(v) is bool, "boolean required")
-            e.db.execute("UPDATE registry SET archived=? WHERE id=?", (v, a.id))
+            profile_api.stage(
+                e, a.id, "ARCHIVED" if v else "ACTIVE_DEVELOPMENT", a.version, "web"
+            )
         else:
             info = json.loads(row[0])
+            n, profile = profiles.stored(e, a.id)
+            require(n == a.version, "profile changed")
+            if a.stage in profiles.Stage.__args__:
+                profile.lifecycle_stage = a.stage
+            profile.milestones = [public(item)[:100] for item in a.milestones]
+            profiles.change(
+                e, a.id, profiles.dump(profile), n, commit=True, actor="web"
+            )
             info.update(
                 description=public(a.description),
                 goals=public(a.goals),
-                stage=public(a.stage),
+                stage=profile.lifecycle_stage,
                 milestones=[public(item)[:100] for item in a.milestones],
             )
             e.db.execute(
@@ -194,7 +210,7 @@ def perform(e, a):
                 trees.head(e.project(t["project"]).root) == t["base_revision"],
                 "base changed",
             )
-            job = Job(**{k: t[k] for k in Job.model_fields})
+            job = Job(**{k: t[k] for k in Job.model_fields if k in t})
             replacement = e.submit(job)
             t["retry_id"] = replacement["task_id"]
             e.save(t)
@@ -221,6 +237,11 @@ def view(t):
         "reviewed": t.get("reviewed"),
         "changed": [public(f) for f in t.get("changed", [])],
         "retry": t.get("retry_id"),
+        "milestone": t.get("milestone"),
+        "module": t.get("module"),
+        "category": t.get("category"),
+        "routing_reason": t.get("reason") or t.get("profile", {}).get("reason"),
+        "profile_version": t.get("profile", {}).get("version"),
     }
 
 
@@ -361,7 +382,7 @@ def app_for(e, frontend=None, live=False):
         ).fetchone()
         readings = limits.snapshots(e)
         return {
-            "projects": cached[1],
+            "projects": profile_api.list_projects(e, cached[1]),
             "codex_limits": readings.get("codex", {"at": 0, "windows": []}),
             "kimi_snapshot": readings.get("kimi", {"at": 0, "windows": []}),
             "tasks": board.project_tasks(
@@ -386,6 +407,35 @@ def app_for(e, frontend=None, live=False):
                 "mcp_calls", 0
             ),
         }
+
+    def current_config():
+        if live:
+            cfg = load()
+            require(cfg.state == e.root, "state changed")
+            e.cfg = cfg
+
+    @app.get("/api/profiles/{pid}")
+    async def get_profile(pid: str, r: Request, version: int | None = None):
+        auth.check(r)
+        current_config()
+        return profile_api.detail(e, pid, version)
+
+    @app.post("/api/profiles/{pid}")
+    async def edit_profile(pid: str, a: profile_api.Edit, r: Request):
+        auth.check(r, True)
+        current_config()
+        try:
+            result = profile_api.edit(e, pid, a)
+        except (OSError, ValueError, RuntimeError, KeyError):
+            e.emit(
+                "PROFILE_REFUSED",
+                source="web",
+                level="warning",
+                payload={"action": a.action},
+            )
+            raise HTTPException(409, "invalid profile or version") from None
+        cached[0] = 0
+        return result
 
     @app.get("/api/review/{i}")
     async def review(i: str, r: Request, offset: int = 0):

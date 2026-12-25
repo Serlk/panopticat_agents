@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from pathlib import Path
 
 from .policy import KHOME, KIMI, ROOT, clean, managed, require
+from .toolset import BASELINE, command
 from .trees import pack, validate
 
 job_context = ContextVar("job_context", default=None)
@@ -102,6 +103,17 @@ def base(cfg, carrier=False):
         "GIT_COMMITTER_NAME": "Worker",
         "GIT_COMMITTER_EMAIL": "worker@localhost",
     }
+    if not carrier and cfg._tools is not None:
+        # Expose an explicit /usr/bin surface, including the offline shell baseline.
+        # No local host installations. Keep distribution runtime libraries read-only.
+        if Path("/usr/local").is_dir():
+            args += ["--tmpfs", "/usr/local", "--remount-ro", "/usr/local"]
+        args += ["--tmpfs", "/usr/bin"]
+        for name in sorted(set(BASELINE + cfg._tools)):
+            source = command(name)
+            if source:
+                args += ["--ro-bind", str(source), "/usr/bin/" + name]
+        args += ["--remount-ro", "/usr/bin"]
     if carrier:
         env.update(
             KIMI_CODE_HOME="/profile",
@@ -215,6 +227,12 @@ async def run(cfg, argv, data, bound, timeout):
 async def offline(
     cfg, files, *, command=None, test=None, readonly=False, metadata=None
 ):
+    if test and cfg._tools is not None:
+        # Only the trusted independent test runner can add its configured executable.
+        cfg = cfg.model_copy(deep=True)
+        executable = Path(test[0]).name
+        if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.+-]{0,62}", executable):
+            cfg._tools.append(executable)
     args = base(cfg) + [
         "--ro-bind",
         str(ROOT / "worker/inside.py"),
@@ -273,9 +291,21 @@ def carrier(cfg, folder, sock, sid):
         ROOT / "worker/mcp.json": "/profile/mcp.json",
         ROOT / "worker/bridge.py": "/bridge.py",
         ROOT / "worker/agent.md": "/profile/agents/isolated-developer.md",
-        ROOT / "skills/kimi": "/skills",
         sock: "/run/workspace.sock",
     }
+    args += ["--dir", "/skills"]
+    job = job_context.get()
+    if job and job[1]:
+        from . import context, profiles
+
+        e, i = job
+        task = e.task(i)
+        frozen = task.get("profile")
+        if frozen:
+            require(task["model"] == model, "model policy changed")
+            p = profiles.stored(e, task["project"], frozen["version"])[1]
+            for name, path in context.skill_files(e, p, frozen["selected"]).items():
+                mounts[path] = "/skills/" + name + "/SKILL.md"
     for f in ("credentials", "oauth", "device_id", "region"):
         if (KHOME / f).exists():
             mounts[KHOME / f] = "/profile/" + f

@@ -21,6 +21,16 @@ assert (
 assert list(json.loads(Path("worker/mcp.json").read_text())["mcpServers"]) == [
     "workspace"
 ]
-assert len(list(Path("skills/kimi").glob("*/SKILL.md"))) == 11
-assert len(list(Path("skills/codex").glob("*/SKILL.md"))) == 5
+templates = tomllib.loads(Path("worker/templates.toml").read_text())
+assert "generic" in templates
+assert all(
+    {"categories", "tools", "modules", "review", "checks"} <= set(t)
+    for t in templates.values()
+)
+# The offline Git export intentionally omits the trusted skill trees.
+if Path.cwd() == Path("/work") and Path("/inside.py").is_file():
+    assert not Path("skills/codex").exists() and not Path("skills/kimi").exists()
+else:
+    assert len(list(Path("skills/kimi").glob("*/SKILL.md"))) == 11
+    assert len(list(Path("skills/codex").glob("*/SKILL.md"))) == 5
 print("Parsed source, verified launch and policy invariants")

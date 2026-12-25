@@ -89,9 +89,19 @@ def branch(root):
     return git(root, "symbolic-ref", "HEAD").decode().strip()
 
 
+RESERVED_SKILLS = (
+    "skills/codex/",
+    "skills/kimi/",
+    ".agents/skills/",
+    ".codex/skills/",
+    ".kimi/skills/",
+)
+
+
 def pathcheck(name, exclude=()):
     require(
         isinstance(name, str)
+        and not name.lower().startswith(RESERVED_SKILLS)
         and 0 < len(name) <= 512
         and name.isprintable()
         and "\\" not in name
@@ -182,7 +192,9 @@ def snapshot(project, revision, limit):
         meta, name = line.split(b"\t", 1)
         mode, kind, oid, n = meta.decode().split()
         name = name.decode()
-        if any(fnmatchcase(name, p) for p in project.exclude):
+        if name.lower().startswith(RESERVED_SKILLS) or any(
+            fnmatchcase(name, p) for p in project.exclude
+        ):
             continue
         pathcheck(name)
         require(kind == "blob" and mode in ("100644", "100755"), "symlink or submodule")

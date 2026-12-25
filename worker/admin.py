@@ -20,8 +20,10 @@ def enrollment(e):
         except (ValueError, OSError):
             continue
         return {"decision": "allowed", "project": k}
-    root = next((x for x in [e.cwd, *e.cwd.parents] if (x / ".git").is_dir()), None)
-    if not root:
+    from .registry import boundary
+
+    root = boundary(e, e.cwd)
+    if not root or not (root / ".git").is_dir() or (root / ".git").is_symlink():
         return {"decision": "no_repository"}
     return {
         "decision": "denied"

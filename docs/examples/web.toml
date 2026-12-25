@@ -1,0 +1,16 @@
+schema_version = 1
+project_id = "web"
+project_type = "web_application"
+technology_stack = ["TypeScript"]
+tools = ["node"]
+lifecycle_stage = "TESTING"
+milestones = ["Browser smoke"]
+
+[routing.testing]
+preferred_agent = "kimi"
+required_skills = ["write-tests"]
+required_tools = ["node"]
+
+[routing.integration]
+preferred_agent = "codex"
+allowed_agents = ["codex"]

@@ -39,6 +39,9 @@ class Bus:
         CREATE TABLE IF NOT EXISTS registry(id TEXT PRIMARY KEY,root TEXT UNIQUE,info TEXT,archived INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS cards(id TEXT PRIMARY KEY,project TEXT NOT NULL,body TEXT NOT NULL,version INTEGER NOT NULL,job_id TEXT UNIQUE);
         CREATE TABLE IF NOT EXISTS quota_snapshots(provider TEXT PRIMARY KEY,body TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS profiles(project TEXT,version INTEGER,body TEXT NOT NULL,at REAL,actor TEXT,PRIMARY KEY(project,version));
+        CREATE TABLE IF NOT EXISTS active_sessions(sid TEXT PRIMARY KEY,project TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS admissions(project TEXT PRIMARY KEY,turn INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS options(id INTEGER PRIMARY KEY,config TEXT);
         CREATE TABLE IF NOT EXISTS units(unit TEXT PRIMARY KEY,task TEXT,started REAL);
         CREATE TABLE IF NOT EXISTS heartbeat(pid INTEGER PRIMARY KEY,at REAL);
@@ -142,6 +145,8 @@ class Bus:
                     )
             if state == "APPROVED" and (
                 t["mode"] == "SAFE"
+                or t.get("approved_policy", {}).get("confirm")
+                or t.get("profile", {}).get("approval")
                 or self.cfg.require_user_approval
                 or self.cfg.allowed_projects[t["project"]].require_user_approval
             ):
@@ -184,6 +189,9 @@ class Bus:
         )
         if row:
             with self.transaction():
+                from .registry import migrate
+
+                migrate(self, row[0], project)
                 self.db.execute(
                     "UPDATE registry SET id=? WHERE root=?", (project, str(root))
                 )

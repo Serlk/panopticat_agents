@@ -1,0 +1,435 @@
+"""Validated, declarative profiles. Nothing in a repository can enroll a root."""
+
+import difflib
+import json
+import re
+import time
+import tomllib
+from functools import lru_cache
+from typing import Annotated, Literal
+
+from pydantic import Field
+
+from .events import public, tag
+from .policy import ROOT, Limits, Strict, require
+from .toolset import BASELINE
+
+Agent = Literal["codex", "kimi"]
+Stage = Literal[
+    "DISCOVERY",
+    "PLANNING",
+    "ACTIVE_DEVELOPMENT",
+    "TESTING",
+    "REVIEW",
+    "RELEASE_PREPARATION",
+    "MAINTENANCE",
+    "PAUSED",
+    "ARCHIVED",
+]
+Name = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.+-]{0,62}$")]
+Category = Literal[
+    "architecture",
+    "complex_implementation",
+    "routine_implementation",
+    "debugging",
+    "reverse_engineering",
+    "decompilation",
+    "source_analysis",
+    "binary_analysis",
+    "log_analysis",
+    "research",
+    "testing",
+    "documentation",
+    "asset_creation",
+    "optimization",
+    "security_review",
+    "infrastructure",
+    "final_review",
+    "integration",
+]
+OWNED = {"architecture", "security_review", "final_review", "integration"}
+HIGH = {
+    "infrastructure",
+    "security_review",
+    "binary_analysis",
+    "reverse_engineering",
+    "decompilation",
+}
+SKILLS = {
+    "debugging": "debug",
+    "testing": "write-tests",
+    "documentation": "documentation",
+    "log_analysis": "log-analyzer",
+    "infrastructure": "infra-as-code",
+    "source_analysis": "code-review",
+    "optimization": "refactor",
+    "routine_implementation": "implement-feature",
+    "complex_implementation": "implement-feature",
+    "security_review": "security-audit",
+}
+GLOBAL = [
+    "kimi-orchestrator",
+    "kimi-parallel",
+    "kimi-reviewer",
+    "kimi-integration",
+    "kimi-token-optimizer",
+]
+
+
+class Template(Strict):
+    categories: list[Category]
+    tools: list[Name]
+    checks: list[str]
+    review: list[str]
+    modules: list[Name]
+    safe: bool = False
+    preferred: dict[Category, Agent] = Field(default_factory=dict)
+    skills: list[Name] = Field(default_factory=list)
+
+
+class Rule(Strict):
+    preferred_agent: Agent = "kimi"
+    allowed_agents: list[Agent] = Field(default_factory=lambda: ["codex", "kimi"])
+    fallback_agent: Literal["codex"] = "codex"
+    parallelizable: bool = True
+    risk_level: Literal["normal", "critical"] = "normal"
+    required_skills: list[Name] = Field(default_factory=list)
+    required_tools: list[Name] = Field(default_factory=list)
+    required_review: Literal[True] = True
+
+
+class Guard(Strict):
+    mandatory: Literal[True] = True
+    reviewer: Literal["codex"] = "codex"
+    require_tests: Literal[True] = True
+    isolation_required: Literal[True] = True
+    paid_api: Literal[False] = False
+    production_access: Literal[False] = False
+    allow_push: Literal[False] = False
+    allow_deploy: Literal[False] = False
+    fallback_agent: Literal["codex"] = "codex"
+
+
+class Scope(Strict):
+    codex: list[Name] = Field(default_factory=list)
+    kimi: list[Name] = Field(default_factory=list)
+    shared: list[Name] = Field(default_factory=list)
+
+
+class Restrictions(Strict):
+    max_kimi_workers: int | None = Field(default=None, ge=1, le=8)
+    task_timeout_seconds: int | None = Field(default=None, ge=5, le=7200)
+    resources: dict[
+        Literal["cpu_percent", "memory_mb", "disk_mb", "processes", "snapshot_mb"], int
+    ] = Field(default_factory=dict)
+    tools: list[Name] | None = None
+    require_user_approval: bool = False
+    safe: bool = False
+
+
+class Profile(Restrictions):
+    schema_version: Literal[1]
+    project_id: Name
+    project_type: Name = "generic"
+    group: Name | None = None
+    component: Name | None = None
+    technology_stack: list[Name] = Field(default_factory=list)
+    priority: int = Field(default=0, ge=-5, le=5)
+    lifecycle_stage: Stage = "DISCOVERY"
+    kimi_enabled: bool = True
+    codex_role: Name = "lead"
+    kimi_role: Name = "developer"
+    skills: Scope = Scope()
+    routing: dict[Category, Rule] = Field(default_factory=dict)
+    security: Guard = Guard()
+    knowledge: list[str] = Field(default_factory=list, max_length=32)
+    verified_revision: str | None = Field(
+        default=None, pattern="^[a-f0-9]{40}(?:[a-f0-9]{24})?$"
+    )
+    roadmap: list[str] = Field(default_factory=list, max_length=20)
+    milestones: list[str] | None = Field(default=None, max_length=20)
+    review_checks: list[str] = Field(default_factory=list, max_length=12)
+
+
+@lru_cache(maxsize=1)
+def templates():
+    raw = tomllib.loads((ROOT / "worker/templates.toml").read_text())
+    return {
+        key: Template.model_validate(row)
+        for key, row in raw.items()
+        if re.fullmatch(r"[a-z0-9_]{1,48}", key)
+    }
+
+
+def parse(text, pid):
+    require(
+        len(text.encode()) <= 6000 and public_lines(text), "invalid profile content"
+    )
+    row = tomllib.loads(text)
+    require(type(row.get("schema_version")) is int, "schema_version required")
+    if row["schema_version"] == 0:
+        require("type" in row and "project_type" not in row, "ambiguous migration")
+        row["project_type"] = row.pop("type")
+        row["schema_version"] = 1
+    profile = Profile.model_validate(row)
+    require(public_lines(dump(profile)), "unsafe escaped content")
+    for value in row.get("security", {}).values():
+        require(type(value) in (str, bool), "invalid security type")
+    require(
+        profile.project_id == pid and profile.project_type in templates(),
+        "profile identity or type",
+    )
+    require(all(len(m) <= 100 for m in profile.milestones or []), "milestone too long")
+    for v in [*profile.roadmap, *(profile.milestones or []), *profile.review_checks]:
+        require(
+            v.strip() == v and v and len(v) <= 120 and v.isprintable(), "invalid label"
+        )
+    require(
+        len(set(profile.milestones or [])) == len(profile.milestones or []),
+        "duplicate milestone",
+    )
+    for name in profile.knowledge:
+        from .trees import pathcheck
+
+        pathcheck(name)
+        require(name.lower().endswith((".md", ".rst", ".txt")), "documentation only")
+    for k, r in profile.routing.items():
+        require(
+            "codex" in r.allowed_agents and r.preferred_agent in r.allowed_agents,
+            "invalid fallback",
+        )
+        require(k not in OWNED or r.allowed_agents == ["codex"], "reserved category")
+    return profile
+
+
+def public_lines(text):
+    return all(public(line) == line for line in text.splitlines())
+
+
+def dump(p):
+    lines = []
+
+    def visit(path, data):
+        if path:
+            lines.append("[" + ".".join(path) + "]")
+        for key, v in data.items():
+            if not isinstance(v, dict):
+                lines.append(key + " = " + json.dumps(v, ensure_ascii=False))
+        for key, v in data.items():
+            if isinstance(v, dict):
+                visit([*path, key], v)
+
+    visit([], p.model_dump(exclude_none=True, exclude_unset=True))
+    return "\n".join(lines) + "\n"
+
+
+def stored(e, pid, version=None):
+    query = "SELECT version,body FROM profiles WHERE project=?"
+    params = (pid,)
+    if version is not None:
+        query += " AND version=?"
+        params += (version,)
+    row = e.db.execute(query + " ORDER BY version DESC LIMIT 1", params).fetchone()
+    if row:
+        return row["version"], parse(row["body"], pid)
+    require(version in (None, 0), "unknown revision")
+    info = e.db.execute(
+        "SELECT info,archived FROM registry WHERE id=?", (pid,)
+    ).fetchone()
+    stage = (
+        "ARCHIVED"
+        if info and info["archived"]
+        else json.loads(info[0]).get("stage")
+        if info
+        else None
+    )
+    return 0, Profile(
+        schema_version=1,
+        project_id=pid,
+        project_type="generic",
+        lifecycle_stage=stage if stage in Stage.__args__ else "DISCOVERY",
+        milestones=json.loads(info[0]).get("milestones") if info else None,
+    )
+
+
+def effective(e, p, task=None):
+    template = templates()[p.project_type]
+    c = e.cfg
+    policy = c.allowed_projects.get(p.project_id)
+    values = {
+        "baseline_tools": BASELINE,
+        "security": Guard().model_dump(),
+        "isolation_backend": c.isolation_backend,
+        "network_policy": c.network_policy,
+        "default_mode": c.default_mode,
+        "model": c.model_preferences[0],
+        "test": bool(policy),
+        "max_kimi_workers": c.max_parallel_tasks,
+        "task_timeout_seconds": c.task_timeout,
+        "safe": bool(c.default_mode == "SAFE" or (policy and policy.safe_only)),
+        "require_user_approval": bool(
+            c.require_user_approval or (policy and policy.require_user_approval)
+        ),
+    }
+    values.update(c.resource_limits.model_dump())
+    sources = {k: "global.system" for k in values}
+    for k in ("model", "default_mode", "test", "safe", "require_user_approval"):
+        sources[k] = "global.agent"
+
+    def setval(k, v, source):
+        values[k] = v
+        sources[k] = source
+
+    if template.safe:
+        setval("safe", True, "type")
+    setval("tools", template.tools, "type")
+    if (
+        p.project_type == "generic"
+        and policy
+        and policy.test
+        and policy.test[0] in {x for tpl in templates().values() for x in tpl.tools}
+    ):
+        setval("tools", [policy.test[0]], "global.agent")
+    for k in ("modules", "checks", "review", "categories"):
+        setval(k, getattr(template, k), "type")
+    for k in (
+        "project_id",
+        "project_type",
+        "priority",
+        "lifecycle_stage",
+        "group",
+        "component",
+        "technology_stack",
+        "codex_role",
+        "kimi_role",
+        "skills",
+        "kimi_enabled",
+        "routing",
+        "knowledge",
+        "verified_revision",
+        "milestones",
+        "roadmap",
+        "review_checks",
+    ):
+        setval(
+            k,
+            p.model_dump()[k],
+            "project" if k in p.model_fields_set else "global.agent",
+        )
+    for source, layer in (("project", p), ("task", task)):
+        if layer is None:
+            continue
+        for k in ("task_timeout_seconds", "max_kimi_workers"):
+            v = getattr(layer, k)
+            if v is not None:
+                require(v <= values[k], "resource ceiling exceeded")
+                setval(k, v, source)
+        if layer.resources:
+            Limits.model_validate({**c.resource_limits.model_dump(), **layer.resources})
+            for k, v in layer.resources.items():
+                require(v <= values[k], "resource ceiling exceeded")
+                setval(k, v, source)
+        for k in ("safe", "require_user_approval"):
+            if k in layer.model_fields_set:
+                require(getattr(layer, k) or not values[k], "cannot weaken policy")
+                setval(k, getattr(layer, k), source)
+        if layer.tools is not None:
+            allowed = (
+                set(values["tools"])
+                if source == "task"
+                else {x for tpl in templates().values() for x in tpl.tools}
+            )
+            require(set(layer.tools) <= allowed, "tool not allowed")
+            setval("tools", layer.tools, source)
+    from .routing import rule_for
+
+    for cat in Category.__args__:
+        setval(
+            "routing." + cat,
+            rule_for(p, cat).model_dump(),
+            "global.system"
+            if cat in OWNED
+            else "project"
+            if cat in p.routing
+            else "type"
+            if cat in template.preferred
+            else "global.agent",
+        )
+    setval("security", Guard().model_dump(), "global.system")
+    from .context import skill_catalog
+
+    setval(
+        "enabled_skills",
+        skill_catalog(e, p),
+        "project" if "skills" in p.model_fields_set else "type",
+    )
+    return {"values": values, "sources": sources}
+
+
+def change(e, pid, text, expected, *, commit=False, actor="codex"):
+    current, old = stored(e, pid)
+    require(current == expected, "stale profile")
+    p = parse(text, pid)
+    if p.milestones is None and old.milestones:
+        p.milestones = old.milestones
+    if p.verified_revision and (
+        p.verified_revision != old.verified_revision or p.knowledge != old.knowledge
+    ):
+        from .context import knowledge
+
+        status = knowledge(e, p, validate=True)
+        require(
+            p.knowledge
+            and not status["stale"]
+            and not status["missing"]
+            and not set(status["invalid"]).intersection(p.knowledge),
+            "unverified documentation",
+        )
+    data = effective(e, p)
+    body = dump(p)
+    require(len(body.encode()) <= 6000, "profile too large")
+    result = {
+        "version": current,
+        "diff": "".join(
+            difflib.unified_diff(
+                dump(old).splitlines(True),
+                body.splitlines(True),
+                fromfile="current",
+                tofile="candidate",
+            )
+        ),
+        "effective": data,
+        "toml": body,
+    }
+    if not commit or not result["diff"]:
+        return result
+    with e.transaction():
+        require(stored(e, pid)[0] == expected, "stale profile")
+        require(
+            e.db.execute("SELECT 1 FROM registry WHERE id=?", (pid,)).fetchone(),
+            "unknown project",
+        )
+        version = current + 1
+        e.db.execute(
+            "INSERT INTO profiles VALUES(?,?,?,?,?)",
+            (pid, version, body, time.time(), actor),
+        )
+        info = json.loads(
+            e.db.execute("SELECT info FROM registry WHERE id=?", (pid,)).fetchone()[0]
+        )
+        info["stage"] = p.lifecycle_stage
+        if p.milestones is not None:
+            info["milestones"] = p.milestones
+        e.db.execute(
+            "UPDATE registry SET info=?,archived=? WHERE id=?",
+            (json.dumps(info), int(p.lifecycle_stage == "ARCHIVED"), pid),
+        )
+        e.emit(
+            "PROFILE_UPDATED",
+            project=pid,
+            source=actor,
+            payload={"version": version, "digest": tag(body)},
+        )
+    e.event.set()
+    result["version"] = version
+    return result

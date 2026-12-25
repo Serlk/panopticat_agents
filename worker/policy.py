@@ -46,6 +46,7 @@ class Project(Strict):
 
 
 class Settings(Strict):
+    _tools: list[str] | None = None
     default_mode: Mode = "BALANCED"
     max_parallel_tasks: int = Field(ge=1, le=8)
     max_review_iterations: int = Field(ge=1, le=3)

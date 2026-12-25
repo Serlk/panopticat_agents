@@ -24,6 +24,14 @@ async def test_rpc_and_registry(e):
             m = build(None)
             r = await m.call_tool("kimi_health", {})
             assert r[1]["project"]["decision"] == "allowed", r
+            e.cfg.allowed_projects["demo"].safe_only = True
+            response = await m.call_tool(
+                "project_profile",
+                {"action": "effective_config", "restrictions": {"max_kimi_workers": 1}},
+            )
+            assert response[1]["values"]["safe"]
+            assert response[1]["sources"]["safe"] == "global.agent"
+            assert response[1]["values"]["max_kimi_workers"] == 1
             args = {
                 "kind": "PreToolUse",
                 "id": "123",
@@ -35,7 +43,16 @@ async def test_rpc_and_registry(e):
             await ipc.call("observe", args)
             events = e.events()
             assert "fake-secret" not in json.dumps(events)
-            assert len([r for r in events if r["session_id"]]) == 1
+            assert (
+                len(
+                    [
+                        r
+                        for r in events
+                        if r["session_id"] and r["event_type"] == "TOOL_STARTED"
+                    ]
+                )
+                == 1
+            )
             assert e.events(events[-1]["event_id"]) == []
             assert e.options()["paused"] is False
             assert sock.stat().st_mode & 0o777 == 0o600

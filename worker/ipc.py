@@ -9,10 +9,11 @@ import struct
 import time
 from pathlib import Path
 
-from pydantic_core import to_jsonable_python
+from pydantic import BaseModel
 
 from .engine import client_dir
 from .policy import load, require
+from .registry import current
 from .server import build
 
 
@@ -30,6 +31,17 @@ async def call(method, args):
         return await exchange(method, args)
 
 
+def wire_args(value):
+    # A defaulted False is different from an explicit attempt to disable SAFE.
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json", exclude_unset=True)
+    if isinstance(value, dict):
+        return {key: wire_args(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [wire_args(item) for item in value]
+    return value
+
+
 async def exchange(method, args):
     reader, writer = await asyncio.open_unix_connection(
         str(address()), limit=4 * 1024**2
@@ -37,7 +49,7 @@ async def exchange(method, args):
     try:
         msg = {
             "method": method,
-            "args": to_jsonable_python(args),
+            "args": wire_args(args),
             "cwd": str(Path.cwd()),
         }
         writer.write(json.dumps(msg).encode() + b"\n")
@@ -113,14 +125,7 @@ async def listen(e, addr, reload=True):
                         Path(f"/proc/{pid}/cwd").resolve() == cwd,
                         "different client working directory",
                     )
-                project = next(
-                    (
-                        k
-                        for k, p in e.cfg.allowed_projects.items()
-                        if cwd.is_relative_to(Path(p.path).expanduser())
-                    ),
-                    None,
-                )
+                project = current(e)
                 e.emit(
                     "TOOL_STARTED",
                     project=project,

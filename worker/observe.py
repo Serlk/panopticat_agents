@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from . import registry as projects
 from .board import observe
 from .discovery import visible
 from .events import tag
@@ -49,7 +50,7 @@ TOOLS = {
 def record(e, cwd, args):
     event = args["kind"]
     require(event in KINDS, "unknown event")
-    root = next((p for p in (cwd, *cwd.parents) if (p / ".git").exists()), None)
+    root = projects.boundary(e, cwd)
     if root:
         known = e.db.execute(
             "SELECT id FROM registry WHERE root=?", (str(root),)
@@ -99,6 +100,7 @@ def record(e, cwd, args):
     if key and e.db.execute("SELECT 1 FROM events WHERE dedupe=?", (key,)).fetchone():
         return
     with e.transaction():
+        projects.session(e, pid, sid)
         card = observe(e, pid, sid, turn, kind, payload.get("tool"))
         e.emit(
             kind,

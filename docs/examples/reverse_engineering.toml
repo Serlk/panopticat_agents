@@ -1,0 +1,13 @@
+schema_version = 1
+project_id = "analysis"
+project_type = "reverse_engineering"
+tools = ["readelf", "nm", "strings"]
+max_kimi_workers = 1
+safe = true
+require_user_approval = true
+review_checks = ["Use only authorized offline fixtures", "Document each observation"]
+
+[routing.binary_analysis]
+preferred_agent = "kimi"
+required_tools = ["readelf"]
+risk_level = "critical"

@@ -1,0 +1,12 @@
+schema_version = 1
+project_id = "infra"
+project_type = "infrastructure"
+max_kimi_workers = 1
+tools = ["yamllint"]
+require_user_approval = true
+
+[routing.infrastructure]
+preferred_agent = "kimi"
+parallelizable = false
+required_skills = ["infra-as-code"]
+risk_level = "critical"

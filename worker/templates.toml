@@ -1,0 +1,141 @@
+[generic]
+categories = ["source_analysis","routine_implementation","debugging","testing","documentation","research"]
+tools = []
+checks = ["Independent repository checks","Regression coverage"]
+review = ["Acceptance criteria","Security and compatibility"]
+modules = ["tasks","agents","reviews","timeline","artifacts"]
+
+[custom_game_engine]
+preferred = { complex_implementation = "codex", asset_creation = "kimi" }
+categories = ["complex_implementation","optimization","asset_creation","testing"]
+tools = ["cmake","ninja","gcc","g++","clang","gdb","blender"]
+checks = ["Headless build","Physics determinism","Frame budget"]
+review = ["Memory lifetime","Thread ownership","Asset provenance"]
+modules = ["engine_architecture","rendering","physics","asset_pipeline","3d_preview","gameplay","performance"]
+
+[godot_game]
+categories = ["asset_creation","optimization","testing"]
+tools = ["godot","blender"]
+checks = ["Headless scene import","Script tests"]
+review = ["Scene dependencies","Asset provenance"]
+modules = ["scenes","gameplay","asset_pipeline"]
+
+[unreal_game]
+categories = ["complex_implementation","asset_creation","optimization"]
+tools = ["clang","blender"]
+checks = ["Editor build","Automation tests"]
+review = ["Object lifetime","Packaging"]
+modules = ["gameplay","rendering","asset_pipeline"]
+
+[unity_game]
+categories = ["routine_implementation","asset_creation","testing"]
+tools = ["dotnet","blender"]
+checks = ["Play mode tests","Edit mode tests"]
+review = ["Serialization","Frame allocations"]
+modules = ["scenes","gameplay","performance"]
+
+[reverse_engineering]
+categories = ["reverse_engineering","decompilation","binary_analysis","research"]
+tools = ["analyzeHeadless","rizin","r2","objdump","readelf","nm","strings","jadx","ilspycmd","llvm-objdump","python3"]
+checks = ["Confirm authorized scope","Reproduce static observations"]
+review = ["Evidence and provenance","No execution of unknown inputs"]
+modules = ["binary_inventory","decompilation","function_maps","call_graphs","analysis_artifacts"]
+safe = true
+
+[system_administration]
+categories = ["log_analysis","routine_implementation","documentation"]
+tools = ["shellcheck","python3"]
+checks = ["Syntax checks","Offline fixtures"]
+review = ["Least privilege","Reversibility"]
+modules = ["configuration","validation","security"]
+safe = true
+
+[infrastructure]
+preferred = { infrastructure = "kimi", security_review = "codex" }
+categories = ["infrastructure","testing","documentation"]
+tools = ["terraform","ansible","kubectl","docker","yamllint"]
+checks = ["Offline validation","Fixture-based tests"]
+review = ["State and credential separation","Rollback strategy"]
+modules = ["topology","configuration","validation","deployment_readiness","security"]
+safe = true
+
+[devops]
+categories = ["infrastructure","testing","log_analysis"]
+tools = ["shellcheck","yamllint","docker"]
+checks = ["Lint pipeline","Offline job fixtures"]
+review = ["Secret handling","Release boundaries"]
+modules = ["pipelines","build","validation"]
+safe = true
+
+[cybersecurity]
+categories = ["source_analysis","security_review","testing"]
+tools = ["python3","shellcheck"]
+checks = ["Defensive fixtures","Authorization tests"]
+review = ["Threat model","Trust boundaries"]
+modules = ["security","tests","reviews"]
+safe = true
+
+[web_application]
+preferred = { complex_implementation = "kimi" }
+categories = ["routine_implementation","debugging","testing","optimization"]
+tools = ["node","npm","tsc","vite","playwright"]
+checks = ["Type checks","Browser tests","Build"]
+review = ["Input validation","Accessibility"]
+modules = ["frontend","backend","database","api","tests","build"]
+
+[backend_service]
+categories = ["routine_implementation","testing","log_analysis"]
+tools = ["python3","pytest","go","cargo","node"]
+checks = ["Service contract tests","Migration fixtures"]
+review = ["Access control","Compatibility"]
+modules = ["api","database","tests","build"]
+
+[desktop_application]
+categories = ["routine_implementation","testing","debugging"]
+tools = ["cmake","ninja","dotnet"]
+checks = ["UI smoke tests","Packaging checks"]
+review = ["Platform compatibility","Local permissions"]
+modules = ["frontend","packaging","tests"]
+
+[embedded]
+categories = ["complex_implementation","debugging","testing"]
+tools = ["gcc","clang","cmake","ninja","objdump"]
+checks = ["Cross build","Offline emulator tests"]
+review = ["Hardware assumptions","No automatic flashing"]
+modules = ["firmware","build","memory"]
+safe = true
+
+[mobile_application]
+categories = ["routine_implementation","testing","optimization"]
+tools = ["gradle","java","flutter"]
+checks = ["Unit tests","Package build"]
+review = ["Permissions","Device compatibility"]
+modules = ["frontend","build","performance"]
+
+[automation]
+categories = ["routine_implementation","testing","documentation"]
+tools = ["python3","shellcheck","pwsh"]
+checks = ["Idempotency","Dry-run fixtures"]
+review = ["Side effects","Recovery"]
+modules = ["scripts","tests","validation"]
+
+[data_engineering]
+categories = ["source_analysis","testing","optimization"]
+tools = ["python3","sqlite3","pytest"]
+checks = ["Synthetic data tests","Schema contract"]
+review = ["Data minimization","Recoverability"]
+modules = ["pipeline","schema","tests"]
+
+[research]
+categories = ["research","source_analysis","documentation"]
+tools = ["python3","jupyter"]
+checks = ["Reproducibility","Source attribution"]
+review = ["Uncertainty","Evidence quality"]
+modules = ["evidence","analysis_artifacts","reviews"]
+
+[library]
+categories = ["complex_implementation","testing","documentation"]
+tools = ["cmake","cargo","pytest","tsc"]
+checks = ["Public API compatibility","Consumer fixtures"]
+review = ["Breaking changes","Dependency footprint"]
+modules = ["api","tests","build"]

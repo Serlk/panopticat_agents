@@ -1,0 +1,332 @@
+"""One subscription, one persisted queue, bounded priority with project rotation."""
+
+import time
+from collections import Counter
+
+from . import context, registry, toolset
+from . import profiles as pf
+from .policy import Limits, require
+
+
+def rule_for(p, cat):
+    if cat in pf.OWNED:
+        return pf.Rule(
+            preferred_agent="codex", allowed_agents=["codex"], parallelizable=False
+        )
+    template = pf.templates()[p.project_type]
+    if cat in p.routing:
+        return p.routing[cat]
+    preferred = template.preferred.get(
+        cat, "codex" if cat == "complex_implementation" else "kimi"
+    )
+    return pf.Rule(preferred_agent=preferred)
+
+
+def decide(
+    e,
+    p,
+    cat,
+    *,
+    complexity="normal",
+    critical=False,
+    values=None,
+    dependencies=(),
+    required_tools=(),
+    required_skills=(),
+):
+    rule = rule_for(p, cat)
+    v = values or pf.effective(e, p)["values"]
+    options = e.options()
+    skills = set(rule.required_skills) | set(required_skills)
+    needed = set(rule.required_tools) | set(required_tools)
+    selected = context.selected(e, p, cat, skills)
+    ready = context.tools(v["tools"])
+    b = e.availability()
+    history = [t for t in e.all() if t["project"] == p.project_id]
+    active = sum(t["status"] == "RUNNING" for t in history)
+    recent = [
+        t
+        for t in history
+        if t.get("category") == cat
+        and t["status"] in {"FAILED", "APPLIED", "COMPLETED", "REJECTED"}
+    ][:6]
+    safe = bool(
+        critical
+        or v["safe"]
+        or rule.risk_level == "critical"
+        or cat in pf.HIGH
+        or options["mode"] == "SAFE"
+    )
+    reason = "profile_preference"
+    owner = rule.preferred_agent
+    for condition, why in (
+        (cat in pf.OWNED, "codex_authority"),
+        (not registry.permit(e, p.project_id), "not_enrolled"),
+        (not p.kimi_enabled or "kimi" not in rule.allowed_agents, "project_policy"),
+        (options["pause_kimi"] or options["force_codex"], "local_routing"),
+        (b["state"] == "OPEN" or b["probe"], b["reason"] or "probe"),
+        (skills - set(selected), "missing_skill"),
+        (
+            needed
+            - set(ready["available"])
+            - set(context.tools(toolset.BASELINE)["available"]),
+            "missing_tool",
+        ),
+        (
+            any(
+                e.get(k)["status"] in {"FAILED", "CANCELLED", "REJECTED"}
+                for k in dependencies
+            ),
+            "dependency",
+        ),
+        (
+            len(recent) >= 4
+            and sum(
+                (t["status"] == "REJECTED" or t.get("reason") == "review_limit")
+                for t in recent
+            )
+            >= 4,
+            "recent_failures",
+        ),
+        (complexity == "small" and active >= v["max_kimi_workers"], "busy_small_task"),
+        (
+            complexity == "large"
+            and cat == "routine_implementation"
+            and cat not in p.routing
+            and options["mode"] != "AGGRESSIVE",
+            "complexity",
+        ),
+    ):
+        if condition:
+            owner, reason = "codex", why
+            break
+    if owner == "kimi" and (
+        active >= v["max_kimi_workers"]
+        or options["paused"]
+        or p.lifecycle_stage == "PAUSED"
+    ):
+        reason = "waiting_for_slot"
+    return {
+        "agent": owner,
+        "reason": reason,
+        "category": cat,
+        "safe": safe,
+        "selected": selected,
+        "parallel": rule.parallelizable,
+        "tools": ready["available"],
+        "required_tools": sorted(needed),
+        "required_skills": sorted(skills),
+        "reviewer": "codex",
+        "fallback": "codex",
+    }
+
+
+def snapshot(e, j):
+    version, p = pf.stored(e, j.project)
+    values = pf.effective(e, p, j.restrictions)["values"]
+    cat = j.category or {
+        "research": "research",
+        "plan": "source_analysis",
+        "analyze": "source_analysis",
+    }.get(j.kind, "routine_implementation")
+    for dep in j.depends_on:
+        require(e.task(dep)["project"] == j.project, "foreign dependency")
+    result = decide(
+        e,
+        p,
+        cat,
+        complexity=j.complexity,
+        critical=j.risk == "critical",
+        values=values,
+        dependencies=j.depends_on,
+        required_tools=j.required_tools,
+        required_skills=j.required_skills,
+    )
+    if j.milestone:
+        import json
+
+        info = json.loads(
+            e.db.execute(
+                "SELECT info FROM registry WHERE id=?", (j.project,)
+            ).fetchone()[0]
+        )
+        require(j.milestone in info["milestones"], "unknown milestone")
+    return {
+        **result,
+        "version": version,
+        "type": p.project_type,
+        "role": p.kimi_role,
+        "approval": values["require_user_approval"],
+        "timeout": values["task_timeout_seconds"],
+        "max_workers": values["max_kimi_workers"],
+        "limits": {k: values[k] for k in Limits.model_fields},
+        "knowledge": p.knowledge[:8],
+        "checks": (values["checks"] + p.review_checks)[:8],
+    }
+
+
+def execution(e, t):
+    """Clone per job. A policy edit never mutates an in-flight settings object."""
+    frozen = t.get("profile")
+    cfg = e.cfg.model_copy(deep=True)
+    if frozen:
+        cfg._tools = list(frozen["tools"])
+        cfg.task_timeout = min(cfg.task_timeout, frozen["timeout"])
+        for k, v in frozen["limits"].items():
+            setattr(cfg.resource_limits, k, min(v, getattr(cfg.resource_limits, k)))
+    if t.get("project"):
+        _, current = pf.stored(e, t["project"])
+        now = pf.effective(e, current)["values"]
+        cfg._tools = sorted(
+            set(cfg._tools if frozen else now["tools"]) & set(now["tools"])
+        )
+        cfg.task_timeout = min(cfg.task_timeout, now["task_timeout_seconds"])
+        for k in Limits.model_fields:
+            setattr(
+                cfg.resource_limits, k, min(now[k], getattr(cfg.resource_limits, k))
+            )
+    return cfg
+
+
+def changed(e, t):
+    frozen = t.get("profile")
+    version, p = pf.stored(e, t["project"])
+    if not frozen:
+        return bool(version)
+    if frozen["version"] == version:
+        return bool(
+            (
+                e.cfg.default_mode == "SAFE"
+                or e.options()["mode"] == "SAFE"
+                or e.project(t["project"]).safe_only
+            )
+            and t["mode"] != "SAFE"
+        )
+    v = pf.effective(e, p)["values"]
+    rule = rule_for(p, frozen["category"])
+    return (
+        not p.kimi_enabled
+        or p.project_type != frozen["type"]
+        or (frozen["parallel"] and not rule.parallelizable)
+        or "kimi" not in rule.allowed_agents
+        or rule.preferred_agent != "kimi"
+        or (v["safe"] or rule.risk_level == "critical")
+        and t["mode"] != "SAFE"
+        or not set(frozen["tools"]) <= set(v["tools"])
+        or v["task_timeout_seconds"] < frozen["timeout"]
+        or any(v[k] < val for k, val in frozen["limits"].items())
+        or not set(frozen["selected"])
+        <= set(context.selected(e, p, frozen["category"], frozen["required_skills"]))
+        or not set(rule.required_tools) <= set(frozen["tools"] + toolset.BASELINE)
+        or not set(rule.required_skills) <= set(frozen["selected"])
+    )
+
+
+def ready(e):
+    jobs = e.all()
+    state = {x["task_id"]: x for x in jobs}
+    allocated = {x["task_id"]: x["project"] for x in jobs if x["status"] == "RUNNING"}
+    allocated.update(e.reserved)
+    running = Counter(allocated.values())
+    serial = {
+        x["project"]
+        for x in jobs
+        if x["status"] == "RUNNING" and not x.get("profile", {}).get("parallel", True)
+    }
+    profiles = {}
+    for x in jobs:
+        if x["status"] != "QUEUED":
+            continue
+        pid = x["project"]
+        if pid not in profiles:
+            profiles[pid] = pf.stored(e, pid)[1]
+    contenders = {}
+    now = time.time()
+    turns = dict(e.db.execute("SELECT project,turn FROM admissions"))
+    epoch = max(turns.values(), default=0) + 1
+    for x in jobs:
+        if x["status"] != "QUEUED":
+            continue
+        pid = x["project"]
+        p = profiles[pid]
+        if e.archived(pid) or p.lifecycle_stage in ("PAUSED", "ARCHIVED"):
+            continue
+        if not eligible(e, x):
+            continue
+        policy = x.get("profile", {})
+        cap = min(
+            p.max_kimi_workers or e.cfg.max_parallel_tasks,
+            policy.get("max_workers", e.cfg.max_parallel_tasks),
+        )
+        if (
+            pid in serial
+            or running[pid] >= cap
+            or (running[pid] and not policy.get("parallel", True))
+        ):
+            continue
+        if any(
+            k not in state
+            or state[k]["status"]
+            != ("APPLIED" if state[k]["kind"] == "task" else "COMPLETED")
+            for k in x["depends_on"]
+        ):
+            continue
+        rank = (
+            -x.get("priority", 0) - int((now - x["created"]) / 60),
+            x["created"],
+            x["task_id"],
+        )
+        if pid not in contenders or rank < contenders[pid]:
+            contenders[pid] = rank
+    if not contenders:
+        return None
+    # After at most ten priority turns, a ready lower-priority queue wins.
+    winner = min(
+        contenders,
+        key=lambda pid: (turns.get(pid, 0) - profiles[pid].priority, contenders[pid]),
+    )
+    return contenders[winner][-1], epoch
+
+
+def eligible(e, t):
+    from .admin import identity
+
+    policy = e.cfg.allowed_projects.get(t["project"])
+    try:
+        return bool(
+            policy
+            and str(policy.root) == t["root"]
+            and (not policy.identity or policy.identity == identity(policy.root))
+        )
+    except (ValueError, RuntimeError, OSError):
+        return False
+
+
+def gate(e, t):
+    """Fingerprint current mandatory checks, including inherited type and global policy."""
+    n, p = pf.stored(e, t["project"])
+    policy = e.project(t["project"])
+    safe = bool(
+        p.safe
+        or pf.templates()[p.project_type].safe
+        or policy.safe_only
+        or e.cfg.default_mode == "SAFE"
+        or e.options()["mode"] == "SAFE"
+        or rule_for(p, t.get("category") or "routine_implementation").risk_level
+        == "critical"
+    )
+    return {
+        "version": n,
+        "safe": safe,
+        "confirm": bool(
+            safe
+            or t["mode"] == "SAFE"
+            or e.cfg.require_user_approval
+            or policy.require_user_approval
+            or p.require_user_approval
+            or t.get("profile", {}).get("approval")
+        ),
+        "checks": p.review_checks,
+        "exclude": policy.exclude,
+        "test": policy.test,
+    }

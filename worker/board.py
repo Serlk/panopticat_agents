@@ -7,12 +7,14 @@ from typing import Literal
 
 from pydantic import Field
 
+from . import profiles
 from .engine import Job
 from .events import public, tag
 from .policy import Strict, require
 
 
 class Card(Strict):
+    milestone: str | None = Field(default=None, max_length=100)
     title: str = Field(min_length=1, max_length=240)
     criteria: str = Field(default="", max_length=1000)
     owner: Literal["unassigned", "kimi", "codex"] = "unassigned"
@@ -96,9 +98,18 @@ def edit(e, a):
             and all(public(v) == v for v in (fields.title, fields.criteria)),
             "unsafe content",
         )
+        if fields.milestone:
+            info = json.loads(
+                e.db.execute("SELECT info FROM registry WHERE id=?", (pid,)).fetchone()[
+                    0
+                ]
+            )
+            require(fields.milestone in info["milestones"], "unknown milestone")
         if fields.owner == "kimi":
             require(
-                pid in e.cfg.allowed_projects and str(e.project(pid).root) == root,
+                pid in e.cfg.allowed_projects
+                and str(e.project(pid).root) == root
+                and profiles.stored(e, pid)[1].kimi_enabled,
                 "not allowed",
             )
         if not creating:
@@ -134,6 +145,7 @@ def dispatch(e, a):
     )
     pid = x["project"]
     require(active(e, pid) == str(e.project(pid).root), "project mismatch")
+    require(profiles.stored(e, pid)[1].kimi_enabled, "delegation disabled")
     opts = e.options()
     require(
         not opts["paused"]
@@ -143,7 +155,14 @@ def dispatch(e, a):
         "not available",
     )
     e.submit(
-        Job(project=pid, task=x["title"], criteria=[x["criteria"]], mode="SAFE"), card=x
+        Job(
+            project=pid,
+            task=x["title"],
+            criteria=[x["criteria"]],
+            mode="SAFE",
+            milestone=x.get("milestone"),
+        ),
+        card=x,
     )
 
 

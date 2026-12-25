@@ -1,0 +1,19 @@
+schema_version = 1
+project_id = "engine"
+project_type = "custom_game_engine"
+group = "survival"
+component = "engine"
+technology_stack = ["C", "C++", "CMake"]
+lifecycle_stage = "ACTIVE_DEVELOPMENT"
+priority = 2
+codex_role = "engine_lead"
+kimi_role = "developer"
+tools = ["cmake", "ninja", "g++"]
+milestones = ["Headless build", "Physics tests"]
+roadmap = ["Measure frame budget"]
+review_checks = ["Check deterministic simulation with fixed time steps"]
+
+[routing.testing]
+preferred_agent = "kimi"
+required_tools = ["cmake"]
+required_skills = ["write-tests"]
