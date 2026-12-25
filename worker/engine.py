@@ -123,7 +123,7 @@ class Engine(Store):
         require(re.fullmatch("[0-9a-f]{32}", i), "invalid id")
         return self.root / i
 
-    def submit(self, j):
+    def submit(self, j, *, card=None):
         p = self.project(j.project)
         require(
             len(trees.pack(j.model_dump())) <= 16384
@@ -151,7 +151,8 @@ class Engine(Store):
                 require(self.task(k)["project"] == j.project, "foreign dependency")
             for t in self.local():
                 if (
-                    j.kind == t["kind"] == "task"
+                    t["project"] == j.project
+                    and j.kind == t["kind"] == "task"
                     and t["status"] not in FINAL
                     and overlap(j.paths, t["paths"])
                 ):
@@ -179,6 +180,13 @@ class Engine(Store):
                 "input_bytes": 0,
                 "output_bytes": 0,
             }
+            if card:
+                linked = self.db.execute(
+                    "UPDATE cards SET job_id=? WHERE id=? AND version=? AND project=? AND job_id IS NULL",
+                    (i, card["task_id"], card["version"], j.project),
+                )
+                require(linked.rowcount == 1, "card changed")
+                t["priority"] = card["priority"]
             move(t, "QUEUED")
             self.folder(i).mkdir(mode=0o700)
             self.save(t)
@@ -626,7 +634,8 @@ class Engine(Store):
             self.data(t)
             require(
                 not any(
-                    t["kind"] == other["kind"] == "task"
+                    t["project"] == other["project"]
+                    and t["kind"] == other["kind"] == "task"
                     and other["status"] == "RUNNING"
                     and overlap(t["paths"], other["paths"])
                     for other in self.local()
@@ -770,11 +779,14 @@ class Engine(Store):
             t = self.task(i)
             p = self.project(t["project"])
             with self.lock("repo-" + t["project"]):
+                require(
+                    t["status"] == ("APPLIED" if rollback else "APPROVED"),
+                    "no valid approval",
+                )
                 a, b = self.data(t)
                 self.scope(t, a, b)
                 require(
-                    t["status"] == ("APPLIED" if rollback else "APPROVED")
-                    and revision == t["approval"] == t["tested"] == trees.digest(b),
+                    revision == t["approval"] == t["tested"] == trees.digest(b),
                     "no valid approval",
                 )
                 require(t["tests"][-1]["command"] == p.test, "test policy changed")

@@ -6,7 +6,7 @@ import re
 import time
 from pathlib import Path
 
-from .policy import clean
+from .policy import clean, require
 from .store_types import settings_defaults
 
 PHASE = {
@@ -37,6 +37,7 @@ class Bus:
         self.db.executescript("""
         CREATE TABLE IF NOT EXISTS events(event_id INTEGER PRIMARY KEY AUTOINCREMENT,timestamp REAL,source TEXT,agent_id TEXT,session_id TEXT,project_id TEXT,task_id TEXT,event_type TEXT,severity TEXT,sanitized_payload TEXT,correlation_id TEXT,schema_version INTEGER,dedupe TEXT UNIQUE);
         CREATE TABLE IF NOT EXISTS registry(id TEXT PRIMARY KEY,root TEXT UNIQUE,info TEXT,archived INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS cards(id TEXT PRIMARY KEY,project TEXT NOT NULL,body TEXT NOT NULL,version INTEGER NOT NULL,job_id TEXT UNIQUE);
         CREATE TABLE IF NOT EXISTS options(id INTEGER PRIMARY KEY,config TEXT);
         CREATE TABLE IF NOT EXISTS units(unit TEXT PRIMARY KEY,task TEXT,started REAL);
         CREATE TABLE IF NOT EXISTS heartbeat(pid INTEGER PRIMARY KEY,at REAL);
@@ -160,24 +161,39 @@ class Bus:
             result.append(v)
         return result
 
-    def register(self, root, project=None):
+    def register(self, root, project=None, *, watch=False):
         root = Path(root).resolve()
-        if not (root / ".git").is_dir() or (root / ".git").is_symlink():
+        if (
+            not root.is_dir()
+            or (not watch and not (root / ".git").is_dir())
+            or (root / ".git").is_symlink()
+        ):
             return None
         row = self.db.execute(
             "SELECT id FROM registry WHERE root=?", (str(root),)
         ).fetchone()
         if row and (not project or row[0] == project):
             return row[0]
-        if row:
-            self.db.execute(
-                "UPDATE registry SET id=? WHERE root=?", (project, str(root))
-            )
-            self.db.execute(
-                "UPDATE events SET project_id=? WHERE project_id=?", (project, row[0])
-            )
-            return project
         pid = project or "watch-" + tag(root)
+        require(
+            not self.db.execute(
+                "SELECT id FROM registry WHERE id=?", (pid,)
+            ).fetchone(),
+            "registry identity conflict",
+        )
+        if row:
+            with self.transaction():
+                self.db.execute(
+                    "UPDATE registry SET id=? WHERE root=?", (project, str(root))
+                )
+                self.db.execute(
+                    "UPDATE events SET project_id=? WHERE project_id=?",
+                    (project, row[0]),
+                )
+                self.db.execute(
+                    "UPDATE cards SET project=? WHERE project=?", (project, row[0])
+                )
+            return project
         self.db.execute(
             "INSERT OR IGNORE INTO registry(id,root,info) VALUES(?,?,?)",
             (

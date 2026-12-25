@@ -14,7 +14,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
-from . import trees
+from . import board, discovery, trees
+from .admin import identity
 from .engine import Job, compact
 from .events import public, tag
 from .policy import Strict, load, require
@@ -26,6 +27,10 @@ COOKIE = "pc_session"
 
 class Action(Strict):
     action: Literal[
+        "card_create",
+        "card_update",
+        "card_dispatch",
+        "rescan",
         "paused",
         "pause_kimi",
         "force_codex",
@@ -41,6 +46,9 @@ class Action(Strict):
     ]
     id: str = Field(default="", max_length=64)
     value: bool | int | str | None = None
+    request_id: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
+    card: board.Card | None = None
+    version: int = Field(default=0, ge=0)
     description: str = Field(default="", max_length=500)
     goals: str = Field(default="", max_length=500)
     stage: str = Field(default="", max_length=60)
@@ -96,12 +104,16 @@ def projects(records, cfg):
     for row in records:
         pid = row["id"]
         root = Path(row["root"])
-        try:
-            head = trees.head(root)
-            branch = trees.branch(root).removeprefix("refs/heads/")
-        except (ValueError, OSError):
-            head = branch = "UNKNOWN"
+        branch, head = discovery.metadata(root)
         p = cfg.allowed_projects.get(pid)
+        try:
+            allowed = bool(
+                p
+                and p.root == root
+                and (not p.identity or p.identity == identity(root))
+            )
+        except (ValueError, OSError, RuntimeError):
+            allowed = False
         data.append(
             dict(
                 id=pid,
@@ -110,7 +122,7 @@ def projects(records, cfg):
                 branch=public(branch),
                 revision=head,
                 archived=bool(row["archived"]),
-                allowed=bool(p and Path(p.path).expanduser() == root),
+                allowed=allowed,
                 safe=bool(p and p.safe_only),
             )
         )
@@ -120,7 +132,11 @@ def projects(records, cfg):
 def perform(e, a):
     key = a.action
     v = a.value
-    if key in {"paused", "pause_kimi", "force_codex", "mode", "parallel"}:
+    if key in ("card_create", "card_update"):
+        board.edit(e, a)
+    elif key == "card_dispatch":
+        board.dispatch(e, a)
+    elif key in {"paused", "pause_kimi", "force_codex", "mode", "parallel"}:
         control = e.options()
         if key == "mode":
             require(v in ("SAFE", "BALANCED", "AGGRESSIVE"), "mode")
@@ -345,7 +361,9 @@ def app_for(e, frontend=None, live=False):
         return {
             "projects": cached[1],
             "codex_limits": limits,
-            "tasks": [view(t) for t in e.all() if not t.get("cleaned")],
+            "tasks": board.project_tasks(
+                e, [view(t) for t in e.all() if not t.get("cleaned")]
+            ),
             "request_events": dict(
                 e.db.execute(
                     "SELECT event_type, COUNT(*) FROM events WHERE event_type IN ('TASK_STARTED','TURN_STARTED','TOOL_STARTED') GROUP BY event_type"
@@ -420,7 +438,14 @@ def app_for(e, frontend=None, live=False):
     async def control(a: Action, r: Request):
         session = auth.check(r, a.action != "logout")
         try:
-            if a.action == "codex_limits":
+            if live and a.action.startswith("card_"):
+                cfg = load()
+                require(cfg.state == e.root, "state changed")
+                e.cfg = cfg
+            if a.action == "rescan":
+                require(live, "disabled")
+                await discovery.scan(e)
+            elif a.action == "codex_limits":
                 from .limits import read
 
                 require(time.time() - limits["at"] >= 60, "please wait")

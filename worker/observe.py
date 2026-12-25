@@ -1,5 +1,9 @@
 """Allowlist observability metadata, deliberately discard all free text."""
 
+from pathlib import Path
+
+from .board import observe
+from .discovery import visible
 from .events import tag
 from .policy import require
 
@@ -45,10 +49,22 @@ TOOLS = {
 def record(e, cwd, args):
     event = args["kind"]
     require(event in KINDS, "unknown event")
-    root = next((p for p in (cwd, *cwd.parents) if (p / ".git").is_dir()), None)
-    if not root:
-        return
-    pid = e.register(root)
+    root = next((p for p in (cwd, *cwd.parents) if (p / ".git").exists()), None)
+    if root:
+        known = e.db.execute(
+            "SELECT id FROM registry WHERE root=?", (str(root),)
+        ).fetchone()
+        home = Path.home()
+        if not known and root.is_relative_to(home) and not visible(root, home):
+            return
+        pid = known[0] if known else e.register(root, watch=True)
+    else:
+        registry = {
+            r["root"]: r["id"] for r in e.db.execute("SELECT id,root FROM registry")
+        }
+        pid = next(
+            (registry[str(p)] for p in (cwd, *cwd.parents) if str(p) in registry), None
+        )
     if not pid:
         return
     sid = tag(args.get("session"))
@@ -69,13 +85,28 @@ def record(e, cwd, args):
     for k in ("input_tokens", "output_tokens", "cached_input_tokens", "exit_code"):
         if type(args.get(k)) is int:
             payload[k] = args[k]
-    key = tag([event, sid, args.get("id"), pid]) if args.get("id") else None
-    e.emit(
-        kind,
-        project=pid,
-        source="codex",
-        agent="codex-" + (sid or "unknown")[:8],
-        sid=sid,
-        payload=payload,
-        key=key,
-    )
+    turn = args.get("turn")
+    if event in (
+        "UserPromptSubmit",
+        "Stop",
+        "Interrupt",
+        "turn.started",
+        "turn.completed",
+        "turn.failed",
+    ):
+        turn = turn or args.get("id")
+    key = tag([event, sid, turn, args.get("id"), pid]) if args.get("id") else None
+    if key and e.db.execute("SELECT 1 FROM events WHERE dedupe=?", (key,)).fetchone():
+        return
+    with e.transaction():
+        card = observe(e, pid, sid, turn, kind, payload.get("tool"))
+        e.emit(
+            kind,
+            card,
+            project=pid,
+            source="codex",
+            agent="codex-" + (tag(args.get("agent")) or sid or "unknown")[:8],
+            sid=sid,
+            payload=payload,
+            key=key,
+        )

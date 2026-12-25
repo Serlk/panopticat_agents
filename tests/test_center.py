@@ -15,6 +15,7 @@ from .test_system import run
 async def test_rpc_and_registry(e):
     sock = Path.home() / ".cache/codex-tmp" / ("test-" + str(os.getpid()) + ".sock")
     e.daemon = True
+    e.register(e.cwd, "demo")
     with (
         patch.object(ipc, "address", return_value=sock),
         patch.object(Path, "cwd", return_value=e.cwd),
@@ -45,7 +46,8 @@ async def test_watch(e):
     root = e.cwd.parent / "second"
     root.mkdir()
     (root / ".git").mkdir()
-    record(e, root, {"kind": "SessionStart", "session": "a"})
+    with patch.object(Path, "home", return_value=root.parent):
+        record(e, root, {"kind": "SessionStart", "session": "a"})
     e.register(e.cwd, "demo")
     assert len(list(e.db.execute("SELECT id FROM registry"))) == 2
     assert len(e.cfg.allowed_projects) == 1

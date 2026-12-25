@@ -4,6 +4,7 @@ from pathlib import Path
 
 import uvicorn
 
+from . import discovery
 from .center import app_for
 from .engine import Engine
 from .ipc import address, heartbeat, listen, reconcile
@@ -24,7 +25,8 @@ async def main():
         app = app_for(e, Path.home() / ".local/share/kimi-worker/web", live=True)
         async with await listen(e, address()):
             tasks = [
-                asyncio.create_task(f()) for f in (e.monitor, lambda: heartbeat(e))
+                asyncio.create_task(f())
+                for f in (e.monitor, lambda: heartbeat(e), lambda: discovery.monitor(e))
             ]
             try:
                 web = uvicorn.Server(
