@@ -38,6 +38,7 @@ class Bus:
         CREATE TABLE IF NOT EXISTS events(event_id INTEGER PRIMARY KEY AUTOINCREMENT,timestamp REAL,source TEXT,agent_id TEXT,session_id TEXT,project_id TEXT,task_id TEXT,event_type TEXT,severity TEXT,sanitized_payload TEXT,correlation_id TEXT,schema_version INTEGER,dedupe TEXT UNIQUE);
         CREATE TABLE IF NOT EXISTS registry(id TEXT PRIMARY KEY,root TEXT UNIQUE,info TEXT,archived INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS cards(id TEXT PRIMARY KEY,project TEXT NOT NULL,body TEXT NOT NULL,version INTEGER NOT NULL,job_id TEXT UNIQUE);
+        CREATE TABLE IF NOT EXISTS quota_snapshots(provider TEXT PRIMARY KEY,body TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS options(id INTEGER PRIMARY KEY,config TEXT);
         CREATE TABLE IF NOT EXISTS units(unit TEXT PRIMARY KEY,task TEXT,started REAL);
         CREATE TABLE IF NOT EXISTS heartbeat(pid INTEGER PRIMARY KEY,at REAL);

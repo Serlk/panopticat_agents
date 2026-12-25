@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
-from . import board, discovery, trees
+from . import board, discovery, limits, trees
 from .admin import identity
 from .engine import Job, compact
 from .events import public, tag
@@ -43,10 +43,12 @@ class Action(Strict):
         "project",
         "logout",
         "codex_limits",
+        "kimi_snapshot",
     ]
     id: str = Field(default="", max_length=64)
     value: bool | int | str | None = None
     request_id: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
+    windows: list[limits.ManualWindow] | None = Field(default=None, max_length=3)
     card: board.Card | None = None
     version: int = Field(default=0, ge=0)
     description: str = Field(default="", max_length=500)
@@ -264,7 +266,6 @@ def app_for(e, frontend=None, live=False):
     e.pair = auth.pair
     cached = [0, []]
     previous = {}
-    limits = {"at": 0, "windows": []}
 
     @app.middleware("http")
     async def guard(r, call_next):
@@ -358,9 +359,11 @@ def app_for(e, frontend=None, live=False):
         last = e.db.execute(
             "SELECT at FROM heartbeat ORDER BY at DESC LIMIT 1"
         ).fetchone()
+        readings = limits.snapshots(e)
         return {
             "projects": cached[1],
-            "codex_limits": limits,
+            "codex_limits": readings.get("codex", {"at": 0, "windows": []}),
+            "kimi_snapshot": readings.get("kimi", {"at": 0, "windows": []}),
             "tasks": board.project_tasks(
                 e, [view(t) for t in e.all() if not t.get("cleaned")]
             ),
@@ -446,11 +449,9 @@ def app_for(e, frontend=None, live=False):
                 require(live, "disabled")
                 await discovery.scan(e)
             elif a.action == "codex_limits":
-                from .limits import read
-
-                require(time.time() - limits["at"] >= 60, "please wait")
-                limits.update(at=time.time(), windows=[])
-                limits.update(await read())
+                await limits.refresh(e)
+            elif a.action == "kimi_snapshot":
+                limits.manual(e, a.windows)
             elif a.action == "logout":
                 session["expires"] = 0
             else:

@@ -264,3 +264,31 @@ def test_replay_and_cleanup(e):
     (receipt,) = board.project_tasks(e, [])
     assert receipt["source"] == "receipt" and receipt["task_id"] == second
     assert receipt["status"] == "CANCELLED" and receipt["title"] == "source"
+
+
+@run
+async def test_scan_button(e):
+    from worker import center
+
+    other = e.cwd.parent / "another"
+    other.mkdir()
+    with (
+        patch.object(center, "load", return_value=e.cfg),
+        patch.object(discovery, "discover", return_value=[other]),
+    ):
+        app = app_for(e, live=True)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url=ORIGIN,
+            headers={"Origin": ORIGIN},
+        ) as c:
+            reg = (await c.post("/api/session", json={})).json()
+            e.pair({"code": reg["code"], "role": "control"})
+            c.headers["x-csrf"] = (await c.post("/api/session", json={})).json()["csrf"]
+            assert len((await c.get("/api/monitor")).json()["projects"]) == 1
+            for _ in range(2):
+                assert (
+                    await c.post("/api/control", json={"action": "rescan"})
+                ).status_code == 200
+                projects = (await c.get("/api/monitor")).json()["projects"]
+                assert len(projects) == 2 and not projects[1]["allowed"]
