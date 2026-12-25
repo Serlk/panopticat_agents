@@ -190,3 +190,21 @@ async def test_review_visibility_and_injection(e):
         assert (
             await c.post("/api/control", json={"action": "apply", "id": i})
         ).status_code == 422
+
+
+def test_quota_projection():
+    from worker.limits import windows
+
+    obj = {
+        "rateLimits": {
+            "primary": {
+                "usedPercent": 21,
+                "resetsAt": 1234,
+                "internal": "not included",
+            },
+            "secondary": None,
+            "credits": {"available": 42},
+        }
+    }
+    assert windows(obj) == [{"window": "primary", "usedPercent": 21, "resetsAt": 1234}]
+    assert not windows({})

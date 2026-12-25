@@ -37,6 +37,7 @@ class Action(Strict):
         "archive",
         "project",
         "logout",
+        "codex_limits",
     ]
     id: str = Field(default="", max_length=64)
     value: bool | int | str | None = None
@@ -247,6 +248,7 @@ def app_for(e, frontend=None, live=False):
     e.pair = auth.pair
     cached = [0, []]
     previous = {}
+    limits = {"at": 0, "windows": []}
 
     @app.middleware("http")
     async def guard(r, call_next):
@@ -342,6 +344,7 @@ def app_for(e, frontend=None, live=False):
         ).fetchone()
         return {
             "projects": cached[1],
+            "codex_limits": limits,
             "tasks": [view(t) for t in e.all() if not t.get("cleaned")],
             "request_events": dict(
                 e.db.execute(
@@ -417,7 +420,13 @@ def app_for(e, frontend=None, live=False):
     async def control(a: Action, r: Request):
         session = auth.check(r, a.action != "logout")
         try:
-            if a.action == "logout":
+            if a.action == "codex_limits":
+                from .limits import read
+
+                require(time.time() - limits["at"] >= 60, "please wait")
+                limits.update(at=time.time(), windows=[])
+                limits.update(await read())
+            elif a.action == "logout":
                 session["expires"] = 0
             else:
                 perform(e, a)
