@@ -34,6 +34,8 @@ def git(root, *args, data=None, env=None):
         env={
             "PATH": "/usr/bin",
             "HOME": "/nonexistent",
+            "GIT_COMMITTER_NAME": "Codex Review",
+            "GIT_COMMITTER_EMAIL": "review@localhost",
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": "/dev/null",
             "GIT_NO_REPLACE_OBJECTS": "1",

@@ -156,3 +156,37 @@ async def test_reconcile_and_priority(e):
 
         with pytest.raises(ValueError, match="busy"), other.lock("orchestrator"):
             raise AssertionError
+
+
+@run
+async def test_review_visibility_and_injection(e):
+    import httpx
+
+    from worker import runtime
+    from worker.center import ORIGIN, app_for
+
+    from .test_system import submit
+
+    async def harmless(*args):
+        return "example", {"summary": "<img src=x onerror=alert(1)>"}, 5
+
+    with patch.object(runtime, "invoke", harmless):
+        t = await submit(e, kind="research")
+    app = app_for(e)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url=ORIGIN,
+        headers={"Origin": ORIGIN},
+    ) as c:
+        reg = (await c.post("/api/session", json={})).json()
+        e.pair({"code": reg["code"], "role": "read"})
+        out = await c.get("/api/monitor")
+        assert out.headers["content-type"].startswith("application/json")
+        assert "script-src 'self'" in out.headers["content-security-policy"]
+        assert out.json()["tasks"][0]["summary"].startswith("<img")
+        i = t["task_id"]
+        await c.get("/api/review/" + i)
+        assert not e.task(i).get("reviewed")
+        assert (
+            await c.post("/api/control", json={"action": "apply", "id": i})
+        ).status_code == 422

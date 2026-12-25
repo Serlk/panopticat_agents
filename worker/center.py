@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import secrets
 import time
 from pathlib import Path
@@ -204,11 +205,48 @@ def view(t):
     }
 
 
+def unit_metrics(rows, previous):
+    uid = os.getuid()
+    base = Path(
+        f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice"
+    )
+    result = []
+    samples = {}
+    for row in rows:
+        unit = row["unit"]
+        item = {"task": row["task"], "started": row["started"]}
+        result.append(item)
+        if not unit.startswith("kimi-worker-") or "/" in unit:
+            continue
+        try:
+            path = base / unit
+            current = int((path / "memory.current").read_text())
+            usage = int(
+                dict(
+                    line.split()
+                    for line in (path / "cpu.stat").read_text().splitlines()
+                )["usage_usec"]
+            )
+            now = time.monotonic()
+            item["ram"] = current
+            if unit in previous:
+                at, old = previous[unit]
+                item["cpu"] = round((usage - old) / max(0.001, now - at) / 10000, 1)
+            samples[unit] = (now, usage)
+        except (ValueError, OSError, KeyError):
+            pass
+    previous.update(samples)
+    for name in set(previous) - set(samples):
+        previous.pop(name, None)
+    return result
+
+
 def app_for(e, frontend=None, live=False):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     auth = Access()
     e.pair = auth.pair
     cached = [0, []]
+    previous = {}
 
     @app.middleware("http")
     async def guard(r, call_next):
@@ -250,6 +288,11 @@ def app_for(e, frontend=None, live=False):
 
     @app.get("/health")
     async def health():
+        beat = e.db.execute(
+            "SELECT at FROM heartbeat ORDER BY at DESC LIMIT 1"
+        ).fetchone()
+        if live and (not beat or time.time() - beat[0] > 15):
+            raise HTTPException(503)
         return {"ok": True}
 
     @app.post("/api/session")
@@ -292,7 +335,7 @@ def app_for(e, frontend=None, live=False):
                 records.append(dict(row))
             # Git metadata reads are bounded and kept off the worker event loop.
             cached[:] = [now, await asyncio.to_thread(projects, records, e.cfg)]
-        units = list(e.db.execute("SELECT task,started FROM units"))
+        units = list(e.db.execute("SELECT unit,task,started FROM units"))
         mem = psutil.virtual_memory()
         last = e.db.execute(
             "SELECT at FROM heartbeat ORDER BY at DESC LIMIT 1"
@@ -300,13 +343,18 @@ def app_for(e, frontend=None, live=False):
         return {
             "projects": cached[1],
             "tasks": [view(t) for t in e.all() if not t.get("cleaned")],
+            "request_events": dict(
+                e.db.execute(
+                    "SELECT event_type, COUNT(*) FROM events WHERE event_type IN ('TASK_STARTED','TURN_STARTED','TOOL_STARTED') GROUP BY event_type"
+                )
+            ),
             "events": e.events(latest=True, limit=120),
             "breaker": e.availability(),
             "controls": e.options(),
             "max": e.cfg.max_parallel_tasks,
             "mode": e.cfg.default_mode,
             "heart": last[0] if last else None,
-            "units": [dict(u) for u in units],
+            "units": unit_metrics(units, previous),
             "cpu": psutil.cpu_percent(),
             "ram": mem.percent,
             "mem_total": mem.total,
@@ -367,7 +415,7 @@ def app_for(e, frontend=None, live=False):
 
     @app.post("/api/control")
     async def control(a: Action, r: Request):
-        session = auth.check(r, True)
+        session = auth.check(r, a.action != "logout")
         try:
             if a.action == "logout":
                 session["expires"] = 0

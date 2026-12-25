@@ -574,3 +574,51 @@ def test_checkout_attributes(e):
             "no",
         )
     assert trees.head(e.cwd) == base
+
+
+@host
+@run
+async def test_isolated_network_and_billing(e):
+    from worker.runtime import offline
+
+    command = """python3 - <<'PY'
+import os,socket
+assert not any('API_KEY' in k for k in os.environ)
+s=socket.socket()
+s.settimeout(1)
+assert s.connect_ex(('127.0.0.1',8765)) != 0
+assert not os.path.exists('/run/user')
+assert not os.path.exists('/profile')
+print('offline')
+PY"""
+    _, _, r = await offline(e.cfg, {}, command=command)
+    assert r["code"] == 0 and r["output"].strip() == "offline"
+
+
+@host
+@run
+async def test_refresh(e):
+    with patch.object(runtime, "invoke", fix):
+        t = await submit(e, paths=["app.py"])
+        i = t["task_id"]
+        pages(e, i)
+        await e.test(i)
+        (e.cwd / "independent.py").write_text("value=2\n")
+        trees.git(e.cwd, "add", "independent.py")
+        trees.git(
+            e.cwd,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@localhost",
+            "commit",
+            "-qm",
+            "independent",
+        )
+        updated = await e.refresh(i)
+        assert (
+            not updated["tested"] and updated["result_revision"] != t["result_revision"]
+        )
+        assert "independent.py" not in e.diff(i)["untrusted_diff"]
+        with pytest.raises(ValueError):
+            e.approve(i, updated["result_revision"], "must re-test updated base")

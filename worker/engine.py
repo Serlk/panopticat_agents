@@ -330,7 +330,10 @@ class Engine(Store):
 
     def data(self, t):
         folder = self.folder(t["task_id"])
-        a = json.loads((folder / t.get("base_file", "base.json")).read_bytes())
+        try:
+            a = json.loads((folder / t.get("base_file", "base.json")).read_bytes())
+        except (ValueError, OSError):
+            a = None
         try:
             b = json.loads((folder / (t["result_revision"] + ".json")).read_bytes())
         except (ValueError, OSError):

@@ -92,6 +92,19 @@ class Bus:
         )
 
     def changes(self, t, old):
+        if not old and t["depends_on"]:
+            waiting = [
+                k
+                for k in t["depends_on"]
+                if self.get(k)["status"] not in ("APPLIED", "COMPLETED")
+            ]
+            if waiting:
+                self.emit(
+                    "PROJECT_BLOCKED",
+                    t,
+                    key=t["task_id"] + ":blocked",
+                    payload={"dependencies": len(waiting)},
+                )
         if not old:
             self.emit("TASK_CREATED", t, key=t["task_id"] + ":created", at=t["created"])
         start = len(old["history"]) if old else 0
