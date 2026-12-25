@@ -60,6 +60,10 @@ def decide(
     reason = "profile_preference"
     owner = rule.preferred_agent
     for condition, why in (
+        (
+            e.archived(p.project_id) or p.lifecycle_stage == "ARCHIVED",
+            "archived_project",
+        ),
         (cat in pf.OWNED, "codex_authority"),
         (not registry.permit(e, p.project_id), "not_enrolled"),
         (not p.kimi_enabled or "kimi" not in rule.allowed_agents, "project_policy"),

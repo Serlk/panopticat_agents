@@ -540,3 +540,46 @@ def test_transport_preserves_omissions():
         {"max_kimi_workers": 1},
         {"safe": False},
     ]
+
+
+def test_archive_explained(e):
+    put(e, text='lifecycle_stage="ARCHIVED"')
+    decision = routing.decide(e, pf.stored(e, "demo")[1], "testing")
+    assert decision["reason"] == "archived_project" and decision["agent"] == "codex"
+    assert not profile_api.brief(e, "demo")["kimi"]
+    with pytest.raises(ValueError, match="archived project"):
+        e.submit(job())
+
+
+@run
+async def test_removed_milestone(e):
+    from worker.board import lookup
+    from worker.center import Action, perform
+
+    put(e, text='milestones=["Ship"]')
+    perform(
+        e,
+        Action(
+            action="card_create",
+            id="demo",
+            card={"title": "planning", "milestone": "Ship"},
+        ),
+    )
+    m = build(e)
+    card = (await m.call_tool("project_manage", {"action": "tasks"}))[1]["tasks"][0]
+    assert card["milestone"] == "Ship"
+    with patch.object(e, "start"):
+        i = e.submit(job(milestone="Ship"))["task_id"]
+    put(e, text="milestones=[]", version=1)
+    assert e.task(i)["milestone"] == "Ship"
+    updated = lookup(e, card["task_id"])
+    assert updated["version"] == 2 and updated["milestone"] is None
+    perform(
+        e,
+        Action(
+            action="card_update",
+            id=card["task_id"],
+            version=2,
+            card={"title": "updated"},
+        ),
+    )

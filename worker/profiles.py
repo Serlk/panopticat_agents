@@ -420,6 +420,17 @@ def change(e, pid, text, expected, *, commit=False, actor="codex"):
         info["stage"] = p.lifecycle_stage
         if p.milestones is not None:
             info["milestones"] = p.milestones
+            # Detach editable planning cards only. Frozen job history is immutable.
+            removed = set(old.milestones or []) - set(p.milestones)
+            if removed:
+                e.db.execute(
+                    """
+                    UPDATE cards SET body=json_set(body,'$.milestone',NULL,'$.updated',?), version=version+1
+                    WHERE project=? AND job_id IS NULL AND json_extract(body,'$.source')='manual'
+                    AND json_extract(body,'$.milestone') IN (SELECT value FROM json_each(?))
+                """,
+                    (time.time(), pid, json.dumps(sorted(removed))),
+                )
         e.db.execute(
             "UPDATE registry SET info=?,archived=? WHERE id=?",
             (json.dumps(info), int(p.lifecycle_stage == "ARCHIVED"), pid),

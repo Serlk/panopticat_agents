@@ -5,7 +5,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from . import context, registry, routing, trees
+from . import board, context, registry, routing, trees
 from . import profiles as pf
 from .policy import Strict, require
 
@@ -145,7 +145,7 @@ def brief(e, pid):
         "project_type": p.project_type,
         "profile_version": n,
         "stage": p.lifecycle_stage,
-        "kimi": registry.permit(e, pid) and p.kimi_enabled,
+        "kimi": registry.permit(e, pid) and p.kimi_enabled and not e.archived(pid),
         "role": p.codex_role,
         "tools": context.tools(pf.effective(e, p)["values"]["tools"]),
         "knowledge": p.knowledge[:5],
@@ -205,12 +205,15 @@ def install(e, tool):
             e.db.execute("SELECT info FROM registry WHERE id=?", (pid,)).fetchone()[0]
         )
         if action == "get":
-            return {**brief(e, pid), **info}
+            return {**info, **brief(e, pid)}
         if action == "milestones":
             return {
                 "milestones": info["milestones"],
                 "roadmap": pf.stored(e, pid)[1].roadmap,
             }
+        rows = [t for t in e.local() if t["project"] == pid and not t.get("cleaned")]
+        if action != "queue":
+            rows = board.project_tasks(e, rows, project=pid)
         return {
             "tasks": [
                 {
@@ -221,13 +224,12 @@ def install(e, tool):
                         "priority",
                         "owner",
                         "depends_on",
+                        "parent_id",
                         "milestone",
                     )
                 }
-                for t in e.local()
-                if t["project"] == pid
-                and not t.get("cleaned")
-                and (action != "queue" or t["status"] == "QUEUED")
+                for t in sorted(rows, key=lambda t: t["updated"], reverse=True)
+                if action != "queue" or t["status"] == "QUEUED"
             ][:60]
         }
 

@@ -209,12 +209,17 @@ def observe(e, pid, sid, turn, kind, tool):
     return x
 
 
-def project_tasks(e, workers):
+def project_tasks(e, workers, project=None):
     links = {}
     parents = {}
     cards = []
     visible = {w["task_id"] for w in workers}
-    for row in e.db.execute("SELECT * FROM cards ORDER BY rowid DESC"):
+    query = "SELECT * FROM cards"
+    params = ()
+    if project is not None:
+        query += " WHERE project=?"
+        params = (project,)
+    for row in e.db.execute(query + " ORDER BY rowid DESC", params):
         x = json.loads(row["body"])
         if row["job_id"]:
             job = e.get(row["job_id"])
