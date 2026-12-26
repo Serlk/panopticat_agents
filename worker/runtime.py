@@ -9,6 +9,7 @@ import uuid
 from contextvars import ContextVar
 from pathlib import Path
 
+from . import inspection
 from .policy import KHOME, KIMI, ROOT, clean, managed, require
 from .toolset import BASELINE, command
 from .trees import pack, validate
@@ -128,7 +129,53 @@ def base(cfg, carrier=False):
     return args
 
 
-async def run(cfg, argv, data, bound, timeout):
+def progress(line):
+    # Only public lifecycle types. Never forward provider messages or reasoning.
+    if len(line) > 65536:
+        return
+    try:
+        row = json.loads(line)
+    except (ValueError, RecursionError):
+        return
+    if not isinstance(row, dict):
+        return
+    kind = row.get("type")
+    message = row.get("message")
+    if (
+        kind == "error"
+        and isinstance(message, str)
+        and message.lower().startswith("reconnecting")
+        and "timed out" in message.lower()
+    ):
+        return "connection.timeout"
+    if kind in (
+        "thread.started",
+        "turn.started",
+        "turn.failed",
+        "turn.completed",
+        "error",
+    ):
+        return kind
+    item = row.get("item")
+    if (
+        kind == "item.completed"
+        and isinstance(item, dict)
+        and item.get("type") == "error"
+        and isinstance(item.get("message"), str)
+        and item["message"].startswith(
+            "Falling back from WebSockets to HTTPS transport."
+        )
+    ):
+        return "connection.https"
+    if (
+        kind in ("item.started", "item.completed")
+        and isinstance(item, dict)
+        and item.get("type") == "mcp_tool_call"
+    ):
+        return "mcp." + kind.split(".")[1]
+
+
+async def run(cfg, argv, data, bound, timeout, *, codex_events=False):
     r = cfg.resource_limits
     unit = "kimi-worker-" + uuid.uuid4().hex + ".service"
     args = [
@@ -173,14 +220,43 @@ async def run(cfg, argv, data, bound, timeout):
 
     async def read(stream, n):
         buf = bytearray()
+        # Do not stop on reconnect notices. CLI transport fallback shares our deadline.
+        watch = job and job[0].daemon and stream is p.stdout and codex_events
+        cursor = count = 0
         while chunk := await stream.read(65536):
             if len(buf) + len(chunk) > n:
                 raise Failure("output_limit")
             buf.extend(chunk)
+            if watch and count < 80:
+                while count < 80 and (end := buf.find(b"\n", cursor)) >= 0:
+                    action = progress(buf[cursor:end])
+                    cursor = end + 1
+                    if action:
+                        e, i = job
+                        t = e.get(i)
+                        if t.get("owner") == "codex" and t["status"] == "RUNNING":
+                            e.emit(
+                                "TASK_PROGRESS",
+                                t,
+                                source="codex",
+                                payload={"action": action},
+                            )
+                        count += 1
         return bytes(buf)
 
     async def write():
         try:
+            if cfg._titles_only:
+                from . import order_fallback
+
+                require(job and codex_events, "missing title authorization")
+                service, task_id = job
+                task = service.get(task_id)
+                require(
+                    task["status"] == "RUNNING"
+                    and order_fallback.prompt(service, task).encode() == data,
+                    "title scope changed",
+                )
             p.stdin.write(data)
             await p.stdin.drain()
         except (BrokenPipeError, ConnectionResetError):
@@ -285,17 +361,24 @@ def carrier(cfg, folder, sock, sid):
     home.mkdir(exist_ok=True)
     (folder / "config.toml").write_text(profile)
     args = base(cfg, True) + ["--share-net", "--bind", str(home), "/profile"]
+    agent = "isolated-reader" if cfg._static_read else "isolated-developer"
     mounts = {
         KIMI: "/kimi",
         folder / "config.toml": "/profile/config.toml",
-        ROOT / "worker/mcp.json": "/profile/mcp.json",
+        ROOT
+        / (
+            "worker/reader.json" if cfg._static_read else "worker/mcp.json"
+        ): "/profile/mcp.json",
         ROOT / "worker/bridge.py": "/bridge.py",
-        ROOT / "worker/agent.md": "/profile/agents/isolated-developer.md",
+        ROOT
+        / (
+            "worker/reader.md" if cfg._static_read else "worker/agent.md"
+        ): f"/profile/agents/{agent}.md",
         sock: "/run/workspace.sock",
     }
     args += ["--dir", "/skills"]
     job = job_context.get()
-    if job and job[1]:
+    if job and job[1] and not cfg._static_read:
         from . import context, profiles
 
         e, i = job
@@ -306,19 +389,7 @@ def carrier(cfg, folder, sock, sid):
             p = profiles.stored(e, task["project"], frozen["version"])[1]
             for name, path in context.skill_files(e, p, frozen["selected"]).items():
                 mounts[path] = "/skills/" + name + "/SKILL.md"
-    for f in ("credentials", "oauth", "device_id", "region"):
-        if (KHOME / f).exists():
-            mounts[KHOME / f] = "/profile/" + f
-    for f in ("resolv.conf", "ssl/certs", "hosts", "ca-certificates"):
-        if Path("/etc/" + f).exists():
-            mounts[Path("/etc/" + f)] = "/etc/" + f
-    for src, dst in mounts.items():
-        # Only the trusted CLI may lock and refresh its original managed OAuth store.
-        rw = dst in {"/profile/credentials", "/profile/oauth"}
-        require(
-            not rw or (src.is_dir() and not src.is_symlink()), "unsafe managed store"
-        )
-        args += ["--bind" if rw else "--ro-bind", str(src), dst]
+    mount_managed(args, mounts)
     args += [
         "--remount-ro",
         "/",
@@ -332,7 +403,9 @@ def carrier(cfg, folder, sock, sid):
         "--skills-dir",
         "/skills",
     ]
-    return args + (["--session", sid] if sid else ["--agent", "isolated-developer"])
+    return args + (
+        ["--session", sid] if sid and not cfg._static_read else ["--agent", agent]
+    )
 
 
 def parse(out):
@@ -342,6 +415,8 @@ def parse(out):
             event = json.loads(line)
         except ValueError:
             continue
+        if not isinstance(event, dict):
+            continue
         if event.get("type") == "session.resume_hint":
             sid = event.get("session_id")
         if event.get("role") == "assistant" and not event.get("tool_calls"):
@@ -350,7 +425,7 @@ def parse(out):
                 answer = "".join(
                     x.get("text", "") for x in answer if isinstance(x, dict)
                 )
-    if not answer:
+    if not isinstance(answer, str) or not answer:
         raise Failure("invalid_reply")
     if sid and not re.fullmatch("[a-zA-Z0-9_-]{1,128}", sid):
         raise Failure("session")
@@ -360,10 +435,14 @@ def parse(out):
         result = {"summary": clean(answer), "known_issues": ["unstructured reply"]}
     if not isinstance(result, dict):
         raise Failure("invalid_reply")
+    # Only the trusted adapter may attach transport usage to a model response.
+    result.pop("_usage", None)
     return sid, result
 
 
-async def invoke(cfg, folder, prompt, sid, execute):
+async def invoke(cfg, folder, prompt, sid, execute, provider="kimi"):
+    from . import adapters
+
     lock = asyncio.Lock()
     pending = set()
 
@@ -371,8 +450,14 @@ async def invoke(cfg, folder, prompt, sid, execute):
         pending.add(asyncio.current_task())
         try:
             obj = json.loads(await reader.readline())
-            cmd = obj["command"]
-            require(isinstance(cmd, str) and 0 < len(cmd) <= 32768, "command length")
+            if cfg._static_read:
+                inspection.validate_request(obj)
+                cmd = obj
+            else:
+                cmd = obj["command"]
+                require(
+                    isinstance(cmd, str) and 0 < len(cmd) <= 32768, "command length"
+                )
             async with lock:
                 result = await execute(cmd)
             writer.write(pack(result) + b"\n")
@@ -385,18 +470,68 @@ async def invoke(cfg, folder, prompt, sid, execute):
 
     with tempfile.TemporaryDirectory(dir=cfg.state) as d:
         sock = Path(d) / "w"
-        args = carrier(cfg, folder, sock, sid)
+        args = (
+            adapters.codex_carrier(cfg, sock)
+            if provider == "codex"
+            else carrier(cfg, folder, sock, sid)
+        )
         server = await asyncio.start_unix_server(handle, sock, limit=131072)
         try:
             async with server:
                 code, out, err = await run(
-                    cfg, args, prompt.encode(), cfg.max_output_size, cfg.task_timeout
+                    cfg,
+                    args,
+                    prompt.encode(),
+                    cfg.max_output_size,
+                    cfg.task_timeout,
+                    codex_events=provider == "codex",
                 )
         finally:
             for t in list(pending):
                 t.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
+        if provider == "codex":
+            return adapters.codex_result(
+                out, exit_code=code, stderr=err, proposal=cfg._proposal
+            )
         if code:
             raise classify(err.decode(errors="replace"))
         sid, result = parse(out)
         return sid, result, len(out)
+
+
+def mount_managed(args, mounts):
+    for f in ("credentials", "oauth", "device_id", "region"):
+        if (KHOME / f).exists():
+            mounts[KHOME / f] = "/profile/" + f
+    for f in ("resolv.conf", "ssl/certs", "hosts", "ca-certificates"):
+        if Path("/etc/" + f).exists():
+            mounts[Path("/etc/" + f)] = "/etc/" + f
+    for src, dst in mounts.items():
+        # Only the trusted CLI may lock and refresh its original managed OAuth store.
+        rw = dst in {"/profile/credentials", "/profile/oauth"}
+        require(
+            not rw or (src.is_dir() and not src.is_symlink()), "unsafe managed store"
+        )
+        args += ["--bind" if rw else "--ro-bind", str(src), dst]
+
+
+async def usage_windows(cfg):
+    # No project, workspace bridge, skills, prompts, MCP or persisted CLI session.
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "config.toml"
+        path.write_text(managed(cfg.model_preferences[0]))
+        args = base(cfg, True) + ["--share-net", "--tmpfs", "/profile"]
+        mount_managed(
+            args,
+            {
+                KIMI: "/kimi",
+                path: "/profile/config.toml",
+                ROOT / "worker/quota_screen.py": "/screen.py",
+            },
+        )
+        args += ["--remount-ro", "/", "/usr/bin/python3", "-I", "/screen.py"]
+        status, out, _ = await run(cfg, args, b"", 1024, 27)
+        if status:
+            raise ValueError("usage unavailable")
+        return json.loads(out)

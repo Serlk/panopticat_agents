@@ -43,4 +43,4 @@ if __name__ == "__main__":
             documents=args.documents,
             preview=args.preview,
         )
-        print("LOCOMOTE · WATCH · snapshot", rev)
+        print("VEHICLEDEMO · WATCH · snapshot", rev)

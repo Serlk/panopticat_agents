@@ -1,0 +1,2 @@
+[Service]
+LoadCredential=strata.env:%h/.config/panopticat-ai-node/api.env

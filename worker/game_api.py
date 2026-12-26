@@ -39,7 +39,7 @@ def mount(app, e, auth, config):
         except game.INVALID:
             raise HTTPException(409, "invalid binding") from None
 
-    @app.get("/api/locomote")
+    @app.get("/api/vehicledemo")
     async def overview(r: Request):
         root, b, m = await bound(r)
         try:
@@ -48,7 +48,7 @@ def mount(app, e, auth, config):
         except game.INVALID:
             raise HTTPException(409, "invalid") from None
 
-    @app.get("/api/locomote/document/{key}")
+    @app.get("/api/vehicledemo/document/{key}")
     async def document(key: str, revision: str, r: Request):
         root, b, _ = await bound(r, revision)
         if key not in game.DOCS:
@@ -75,7 +75,7 @@ def mount(app, e, auth, config):
             raise HTTPException(409, "revision_mismatch")
         return result
 
-    @app.get("/api/locomote/asset/{key}")
+    @app.get("/api/vehicledemo/asset/{key}")
     async def asset(key: str, revision: str, r: Request):
         root, b, _ = await bound(r, revision)
         if key not in game.ASSETS or b"%" in r.scope.get("raw_path", b""):

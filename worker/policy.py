@@ -25,6 +25,9 @@ class Limits(Strict):
 
 
 class Project(Strict):
+    strata_readonly: bool = False
+    strata_codex_fallback: bool = False
+    providers: list[str] = ["kimi"]
     identity: str | None = None
     path: str
     test: list[str] = Field(min_length=1)
@@ -45,8 +48,38 @@ class Project(Strict):
         return p
 
 
+class StrataOptions(Strict):
+    admission_bridge: bool = False
+    enabled: bool = False
+    model: Literal["qwen4-35b-a3b-compact"] = "qwen4-35b-a3b-compact"
+    request_timeout_seconds: int = Field(default=300, ge=5, le=300)
+    max_turns: int = Field(default=6, ge=1, le=8)
+
+
 class Settings(Strict):
+    registered_cloud_providers: list[Literal["kimi", "codex"]] = []
+    local_order: bool = False
+    local_order_codex_fallback: bool = False
+    _titles_only: bool = False
+    adaptive_routing: bool = True
+    codex_supervision: bool = False
+    quota_refresh_seconds: int = Field(default=0, ge=0, le=86400)
+
+    @model_validator(mode="after")
+    def quota_period(self):
+        require(
+            self.quota_refresh_seconds == 0 or self.quota_refresh_seconds >= 300,
+            "quota refresh too frequent",
+        )
+        return self
+
+    strata: StrataOptions = Field(default_factory=StrataOptions)
+    codex_included_only_confirmed: bool = False
+    local_gguf: str = ""
     _tools: list[str] | None = None
+    _discard_workspace_changes: bool = False
+    _proposal: bool = False
+    _static_read: bool = False
     default_mode: Mode = "BALANCED"
     max_parallel_tasks: int = Field(ge=1, le=8)
     max_review_iterations: int = Field(ge=1, le=3)

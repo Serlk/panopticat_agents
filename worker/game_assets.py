@@ -1,4 +1,4 @@
-"""Small, deliberately narrow readers for the approved static MAZ-537 asset."""
+"""Small, deliberately narrow readers for the approved static Truck asset."""
 
 import json
 import math
@@ -7,10 +7,10 @@ import zlib
 
 from .policy import require
 
-BASE = "game/assets/models/maz537/"
+BASE = "game/assets/models/truck/"
 KEYS = ("paint", "orm", "instruments")
-IMAGES = {k: f"maz537_{k}.png" for k in KEYS}
-ASSETS = {"model": BASE + "maz537.glb", **{k: BASE + n for k, n in IMAGES.items()}}
+IMAGES = {k: f"truck_{k}.png" for k in KEYS}
+ASSETS = {"model": BASE + "truck.glb", **{k: BASE + n for k, n in IMAGES.items()}}
 MB = 1024**2
 LIMITS = {k: (48 if k == "model" else 8) * MB for k in ASSETS}
 

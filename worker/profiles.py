@@ -88,9 +88,9 @@ class Template(Strict):
 
 
 class Rule(Strict):
-    preferred_agent: Agent = "kimi"
-    allowed_agents: list[Agent] = Field(default_factory=lambda: ["codex", "kimi"])
-    fallback_agent: Literal["codex"] = "codex"
+    preferred_agent: Name = "kimi"
+    allowed_agents: list[Name] = Field(default_factory=lambda: ["codex", "kimi"])
+    fallback_agent: Literal["codex", "auto"] = "auto"
     parallelizable: bool = True
     risk_level: Literal["normal", "critical"] = "normal"
     required_skills: list[Name] = Field(default_factory=list)
@@ -100,14 +100,14 @@ class Rule(Strict):
 
 class Guard(Strict):
     mandatory: Literal[True] = True
-    reviewer: Literal["codex"] = "codex"
+    reviewer: Literal["codex", "independent"] = "independent"
     require_tests: Literal[True] = True
     isolation_required: Literal[True] = True
     paid_api: Literal[False] = False
     production_access: Literal[False] = False
     allow_push: Literal[False] = False
     allow_deploy: Literal[False] = False
-    fallback_agent: Literal["codex"] = "codex"
+    fallback_agent: Literal["codex", "auto"] = "auto"
 
 
 class Scope(Strict):
@@ -128,6 +128,14 @@ class Restrictions(Strict):
 
 
 class Profile(Restrictions):
+    allowed_providers: list[Name] | None = None
+    forbidden_providers: list[Name] = Field(default_factory=list)
+    preferred_providers: list[Name] = Field(default_factory=list)
+    role_providers: dict[Name, list[Name]] = Field(default_factory=dict)
+    local_only: bool = False
+    required_capabilities: list[Name] = Field(default_factory=list)
+    min_quality: int = Field(default=1, ge=1, le=3)
+    quota_reserve_percent: int = Field(default=0, ge=0, le=100)
     schema_version: Literal[1]
     project_id: Name
     project_type: Name = "generic"
@@ -195,7 +203,7 @@ def parse(text, pid):
         require(name.lower().endswith((".md", ".rst", ".txt")), "documentation only")
     for k, r in profile.routing.items():
         require(
-            "codex" in r.allowed_agents and r.preferred_agent in r.allowed_agents,
+            r.preferred_agent in r.allowed_agents,
             "invalid fallback",
         )
         require(k not in OWNED or r.allowed_agents == ["codex"], "reserved category")
@@ -255,7 +263,9 @@ def stored(e, pid, version=None):
 def effective(e, p, task=None):
     template = templates()[p.project_type]
     c = e.cfg
-    policy = c.allowed_projects.get(p.project_id)
+    from . import cloud
+
+    policy = cloud.policy(e, p.project_id)
     values = {
         "baseline_tools": BASELINE,
         "security": Guard().model_dump(),
@@ -263,7 +273,7 @@ def effective(e, p, task=None):
         "network_policy": c.network_policy,
         "default_mode": c.default_mode,
         "model": c.model_preferences[0],
-        "test": bool(policy),
+        "test": bool(policy and policy.test),
         "max_kimi_workers": c.max_parallel_tasks,
         "task_timeout_seconds": c.task_timeout,
         "safe": bool(c.default_mode == "SAFE" or (policy and policy.safe_only)),
@@ -300,6 +310,13 @@ def effective(e, p, task=None):
         "group",
         "component",
         "technology_stack",
+        "forbidden_providers",
+        "preferred_providers",
+        "role_providers",
+        "local_only",
+        "required_capabilities",
+        "min_quality",
+        "quota_reserve_percent",
         "codex_role",
         "kimi_role",
         "skills",
@@ -316,6 +333,29 @@ def effective(e, p, task=None):
             p.model_dump()[k],
             "project" if k in p.model_fields_set else "global.agent",
         )
+    grants = set(policy.providers if policy else [])
+    if e.cfg.strata.enabled and (
+        (policy and policy.strata_readonly)
+        or (
+            hasattr(e, "providers")
+            and e.providers.read("strata-root/" + p.project_id).get("pin")
+        )
+    ):
+        grants.add("strata")
+    else:
+        grants.discard("strata")
+    if p.allowed_providers is not None:
+        require(set(p.allowed_providers) <= grants, "provider grant required")
+        grants &= set(p.allowed_providers)
+    if not p.kimi_enabled:
+        grants.discard("kimi")
+    setval(
+        "allowed_providers",
+        sorted(grants - set(p.forbidden_providers)),
+        "project"
+        if p.allowed_providers is not None or p.forbidden_providers
+        else "global.agent",
+    )
     for source, layer in (("project", p), ("task", task)):
         if layer is None:
             continue
@@ -435,6 +475,9 @@ def change(e, pid, text, expected, *, commit=False, actor="codex"):
             "UPDATE registry SET info=?,archived=? WHERE id=?",
             (json.dumps(info), int(p.lifecycle_stage == "ARCHIVED"), pid),
         )
+        if p.lifecycle_stage == "ARCHIVED":
+            e.db.execute("DELETE FROM memory_vectors WHERE project=?", (pid,))
+            e.db.execute("DELETE FROM memory_scans WHERE project=?", (pid,))
         e.emit(
             "PROFILE_UPDATED",
             project=pid,

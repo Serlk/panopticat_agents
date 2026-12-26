@@ -1,4 +1,4 @@
-"""One subscription, one persisted queue, bounded priority with project rotation."""
+"""Shared quota pools, one persisted queue, bounded priority with project rotation."""
 
 import time
 from collections import Counter
@@ -6,6 +6,7 @@ from collections import Counter
 from . import context, registry, toolset
 from . import profiles as pf
 from .policy import Limits, require
+from .store import UNSATISFIED
 
 
 def rule_for(p, cat):
@@ -40,6 +41,8 @@ def decide(
     skills = set(rule.required_skills) | set(required_skills)
     needed = set(rule.required_tools) | set(required_tools)
     selected = context.selected(e, p, cat, skills)
+    codex = context.selected(e, p, cat, skills, "codex")
+    candidates = [s for s in (selected, codex) if skills <= s.keys()]
     ready = context.tools(v["tools"])
     b = e.availability()
     history = [t for t in e.all() if t["project"] == p.project_id]
@@ -69,7 +72,7 @@ def decide(
         (not p.kimi_enabled or "kimi" not in rule.allowed_agents, "project_policy"),
         (options["pause_kimi"] or options["force_codex"], "local_routing"),
         (b["state"] == "OPEN" or b["probe"], b["reason"] or "probe"),
-        (skills - set(selected), "missing_skill"),
+        (not candidates, "missing_skill"),
         (
             needed
             - set(ready["available"])
@@ -77,10 +80,7 @@ def decide(
             "missing_tool",
         ),
         (
-            any(
-                e.get(k)["status"] in {"FAILED", "CANCELLED", "REJECTED"}
-                for k in dependencies
-            ),
+            any(e.get(k)["status"] in UNSATISFIED for k in dependencies),
             "dependency",
         ),
         (
@@ -104,6 +104,20 @@ def decide(
         if condition:
             owner, reason = "codex", why
             break
+    if (
+        owner == "kimi"
+        and not skills <= selected.keys()
+        and reason == "profile_preference"
+    ):
+        owner, reason = "codex", "skill_scope"
+    if (
+        owner == "codex"
+        and reason == "profile_preference"
+        and not skills <= codex.keys()
+        and skills <= selected.keys()
+        and "kimi" in rule.allowed_agents
+    ):
+        owner, reason = "kimi", "skill_scope"
     if owner == "kimi" and (
         active >= v["max_kimi_workers"]
         or options["paused"]
@@ -116,12 +130,13 @@ def decide(
         "category": cat,
         "safe": safe,
         "selected": selected,
+        "codex_selected": codex,
         "parallel": rule.parallelizable,
         "tools": ready["available"],
         "required_tools": sorted(needed),
         "required_skills": sorted(skills),
-        "reviewer": "codex",
-        "fallback": "codex",
+        "reviewer": p.security.reviewer,
+        "fallback": rule.fallback_agent,
     }
 
 
@@ -146,6 +161,19 @@ def snapshot(e, j):
         required_tools=j.required_tools,
         required_skills=j.required_skills,
     )
+    if j.provider == "strata":
+        require(
+            not (
+                set(result["required_tools"])
+                - set(result["tools"])
+                - set(toolset.BASELINE)
+            ),
+            "missing tool",
+        )
+        require(not result["required_skills"], "unsupported Strata skills")
+        result.update(
+            agent="strata", reason="local_analysis", selected=[], role="researcher"
+        )
     if j.milestone:
         import json
 
@@ -159,7 +187,7 @@ def snapshot(e, j):
         **result,
         "version": version,
         "type": p.project_type,
-        "role": p.kimi_role,
+        "role": j.role,
         "approval": values["require_user_approval"],
         "timeout": values["task_timeout_seconds"],
         "max_workers": values["max_kimi_workers"],
@@ -197,32 +225,43 @@ def changed(e, t):
     version, p = pf.stored(e, t["project"])
     if not frozen:
         return bool(version)
+    owner = t.get("owner")
+    if owner in ("codex", "kimi") and not context.matches_selection(
+        e, p, frozen, owner
+    ):
+        return True
     if frozen["version"] == version:
         return bool(
             (
                 e.cfg.default_mode == "SAFE"
                 or e.options()["mode"] == "SAFE"
-                or e.project(t["project"]).safe_only
+                or e.task_project(t).safe_only
             )
             and t["mode"] != "SAFE"
         )
     v = pf.effective(e, p)["values"]
     rule = rule_for(p, frozen["category"])
     return (
-        not p.kimi_enabled
+        (
+            (
+                t.get("owner") == "kimi"
+                or (t.get("owner") == "unassigned" and frozen.get("agent") == "kimi")
+            )
+            and not p.kimi_enabled
+        )
         or p.project_type != frozen["type"]
         or (frozen["parallel"] and not rule.parallelizable)
-        or "kimi" not in rule.allowed_agents
-        or rule.preferred_agent != "kimi"
+        or (
+            frozen["category"] in p.routing
+            and t.get("owner") not in [None, "unassigned", *rule.allowed_agents]
+        )
         or (v["safe"] or rule.risk_level == "critical")
         and t["mode"] != "SAFE"
         or not set(frozen["tools"]) <= set(v["tools"])
         or v["task_timeout_seconds"] < frozen["timeout"]
         or any(v[k] < val for k, val in frozen["limits"].items())
-        or not set(frozen["selected"])
-        <= set(context.selected(e, p, frozen["category"], frozen["required_skills"]))
         or not set(rule.required_tools) <= set(frozen["tools"] + toolset.BASELINE)
-        or not set(rule.required_skills) <= set(frozen["selected"])
+        or not set(rule.required_skills) <= set(frozen["required_skills"])
     )
 
 
@@ -295,7 +334,14 @@ def ready(e):
 def eligible(e, t):
     from .admin import identity
 
-    policy = e.cfg.allowed_projects.get(t["project"])
+    if t.get("provider") == "strata":
+        try:
+            return str(e.task_project(t).root) == t["root"]
+        except (ValueError, OSError, RuntimeError):
+            return False
+    from . import cloud
+
+    policy = cloud.policy(e, t["project"])
     try:
         return bool(
             policy

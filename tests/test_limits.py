@@ -94,3 +94,51 @@ async def test_first_failure(e):
         await limits.refresh(e)
     result = limits.snapshots(e)["codex"]
     assert result["allowed"] is False and "failed" not in result
+
+
+def test_tui_does_not_infer_from_context_or_account():
+    from worker.quota_screen import windows
+
+    text = "Context 71% used  Plan usage   5h limit ░░  0% used  resets in 2h 4m │ Monthly limit █░  15% used resets in 20d 3h 1m │"
+    a, b = windows(text)
+    assert a == {"period": "five_hours", "seconds": 7440, "remaining": 100}
+    assert b["remaining"] == 85 and b["period"] == "month"
+    assert not windows(text.replace("Plan usage", ""))
+    assert not windows(text.replace("15%", "200%"))
+
+
+@run
+async def test_auto_refresh_shared_and_bounded(e):
+    from worker import runtime
+
+    e.cfg.quota_refresh_seconds = 300
+    with (
+        patch.object(
+            runtime,
+            "usage_windows",
+            return_value=[{"period": "week", "seconds": 9999, "remaining": 55}],
+        ) as usage,
+        patch.object(
+            limits,
+            "read",
+            return_value={"at": time.time(), "windows": [{"usedPercent": 7}]},
+        ) as read,
+    ):
+        await limits.refresh_due(e)
+        await limits.refresh_due(e)
+        assert usage.call_count == read.call_count == 1
+        assert e.providers.quota(e.providers.adapters["kimi"])[0] == 55
+        assert e.providers.quota(e.providers.adapters["codex"])[0] is None
+        assert limits.snapshots(e)["codex"]["windows"][0]["usedPercent"] == 7
+        limits.put(
+            e, "codex_worker", {"at": time.time(), "windows": [{"usedPercent": 101}]}
+        )
+        assert e.providers.quota(e.providers.adapters["codex"])[0] == 0
+        with patch.object(time, "time", return_value=time.time() + 301):
+            usage.side_effect = TimeoutError
+            await limits.refresh_due(e)
+            old = limits.snapshots(e)["kimi"]
+            assert old["failed"] and old["windows"][0]["remaining"] == 55
+        e.cfg.quota_refresh_seconds = 0
+        await limits.refresh_due(e)
+        assert usage.call_count == 2

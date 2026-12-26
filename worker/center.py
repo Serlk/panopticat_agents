@@ -14,7 +14,20 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
-from . import board, discovery, game_api, limits, profile_api, profiles, trees, usage
+from . import (
+    board,
+    cloud,
+    discovery,
+    evidence,
+    game_api,
+    limits,
+    profile_api,
+    profiles,
+    strata_access,
+    supervision,
+    trees,
+    usage,
+)
 from .admin import identity
 from .engine import Job, compact
 from .events import public, tag
@@ -25,12 +38,21 @@ ORIGIN = "http://" + HOST
 COOKIE = "pc_session"
 
 
+class Acknowledgement(Strict):
+    project: str = Field(min_length=1, max_length=128)
+    expected_revision: str = Field(pattern="^[0-9a-f]{64}$")
+    expected_updated: float
+    proposal_only: bool
+
+
 class Action(Strict):
     action: Literal[
+        "operator_rating",
         "project_pause",
         "card_create",
         "card_update",
         "card_dispatch",
+        "card_launch",
         "rescan",
         "paused",
         "pause_kimi",
@@ -44,9 +66,11 @@ class Action(Strict):
         "project",
         "logout",
         "codex_limits",
+        "kimi_limits",
         "kimi_snapshot",
     ]
     id: str = Field(default="", max_length=64)
+    result_stamp: str = Field(default="", max_length=64)
     value: bool | int | str | None = None
     request_id: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
     windows: list[limits.ManualWindow] | None = Field(default=None, max_length=3)
@@ -61,6 +85,28 @@ class Action(Strict):
 class Access:
     def __init__(self):
         self.sessions = {}
+        self.desktop_cookie = None
+        self.generation = secrets.token_hex(16)
+
+    def desktop_session(self):
+        # Same-user socket only. Never accept a browser-supplied cookie or role.
+        if self.sessions.get(self.desktop_cookie, {}).get("expires", 0) <= time.time():
+            cookie = self.new()
+            self.sessions[cookie].update(
+                role="control", code="", expires=time.time() + 43200
+            )
+            self.desktop_cookie = cookie
+        return {"version": 1, "cookie": self.desktop_cookie}
+
+    def desktop_generation(self):
+        if (
+            self.desktop_cookie
+            and self.sessions.get(self.desktop_cookie, {}).get("expires", 0)
+            <= time.time()
+        ):
+            self.desktop_cookie = None
+            self.generation = secrets.token_hex(16)
+        return self.generation
 
     def new(self):
         now = time.time()
@@ -102,6 +148,24 @@ class Access:
         return entry
 
 
+def snapshot_issue(root, head):
+    # Display-only hint. Dispatch still verifies the actual object in isolation.
+    git = root / ".git"
+    try:
+        if (
+            head == "UNKNOWN"
+            and root.resolve(strict=True) == root
+            and not git.is_symlink()
+            and git.is_dir()
+        ):
+            if not (git / "HEAD").is_file() or not (git / "objects").is_dir():
+                return "INCOMPLETE_GIT"
+            return "HEAD_UNAVAILABLE"
+    except (OSError, RuntimeError):
+        return "INVALID_ROOT"
+    return ""
+
+
 def projects(records, cfg):
     data = []
     for row in records:
@@ -122,10 +186,13 @@ def projects(records, cfg):
                 id=pid,
                 **json.loads(row["info"]),
                 root=public(root),
+                evidence=evidence.inspect(root),
                 branch=public(branch),
                 revision=head,
+                strata_reason=snapshot_issue(root, head),
                 archived=bool(row["archived"]),
                 allowed=allowed,
+                providers=p.providers if allowed else [],
                 safe=bool(p and p.safe_only),
             )
         )
@@ -135,13 +202,17 @@ def projects(records, cfg):
 def perform(e, a):
     key = a.action
     v = a.value
-    if key == "project_pause":
+    if key == "operator_rating":
+        supervision.rate(e, a.id, a.result_stamp, v)
+    elif key == "project_pause":
         require(type(v) is bool and not e.archived(a.id), "project pause")
         profile_api.stage(
             e, a.id, "PAUSED" if v else "ACTIVE_DEVELOPMENT", a.version, "web"
         )
     elif key in ("card_create", "card_update"):
         board.edit(e, a)
+    elif key == "card_launch":
+        board.launch(e, a)
     elif key == "card_dispatch":
         board.dispatch(e, a)
     elif key in {"paused", "pause_kimi", "force_codex", "mode", "parallel"}:
@@ -203,35 +274,80 @@ def perform(e, a):
                 t["status"] in ("FAILED", "CANCELLED")
                 and t.get("base_hash") == t.get("result_revision")
                 and not t.get("retry_id")
-                and e.availability()["state"] == "CLOSED",
+                and (
+                    t.get("provider") == "strata"
+                    or e.availability()["state"] == "CLOSED"
+                ),
                 "preserve partial work",
             )
             require(
-                trees.head(e.project(t["project"]).root) == t["base_revision"],
+                (
+                    strata_access.revision(e.task_project(t))[0]
+                    if t.get("provider") == "strata"
+                    else trees.pinned(e.task_project(t))[0]
+                )
+                == t["base_revision"],
                 "base changed",
             )
-            job = Job(**{k: t[k] for k in Job.model_fields if k in t})
-            replacement = e.submit(job)
+            job = Job(
+                **{k: t[k] for k in Job.model_fields if k in t and k != "request_id"}
+            )
+            require(
+                not t.get("triage")
+                and not t.get("advisory")
+                and not t.get("order_digest"),
+                "controlled background task",
+            )
+            replacement = e.submit(
+                job,
+                shared_scope=t.get("shared_scope", False),
+                allow_local_routing=bool(job.script_name),
+                chat_ref=t.get("chat_ref"),
+            )
             t["retry_id"] = replacement["task_id"]
             e.save(t)
     else:
         raise ValueError("not allowed")
 
 
-def view(t):
+def view(t, cfg=None):
     return {
-        **compact(t),
+        **{k: v for k, v in compact(t).items() if k != "inspection"},
+        **(
+            {"result_stamp": supervision.stamp(t), "rating": supervision.rating(t)}
+            if supervision.assessable(t)
+            else {}
+        ),
         "summary": public(t.get("summary", ""))[:300],
         "title": public(t["task"])[:160],
         "model": t["model"],
         "session": tag(t.get("sid")),
         "kind": t["kind"],
+        "plan": public(t.get("plan") or "", 1600) if t["phase"] == "plan" else "",
+        "test_configured": bool(
+            cfg
+            and cfg.allowed_projects.get(t["project"])
+            and cfg.allowed_projects[t["project"]].test
+        ),
+        "advisory": bool(t.get("advisory")),
         "created": t["created"],
         "updated": t["updated"],
         "history": [h[:2] for h in t["history"]],
+        "attempts": [
+            {k: x[k] for k in ("at", "end", "provider", "reason") if k in x}
+            for x in t.get("attempts", [])[-12:]
+        ],
         "tests": [{"exit": x["exit"], "at": x["at"]} for x in t["tests"]],
         "priority": t.get("priority", 0),
         "artifacts": t.get("artifact_count", 0),
+        "operator_ack": t.get("operator_ack"),
+        "script_name": t.get("script_name"),
+        "strata_route": t.get("strata_route"),
+        "partial_snapshot": bool(t.get("script_name") or t.get("omitted")),
+        "origin_turn": "turn-" + t["chat_ref"][5:] if t.get("chat_ref") else None,
+        "folder_scope": (t.get("paths") or ["."]) if t.get("shared_scope") else None,
+        "omitted_links": list(t.get("omitted", {}).values()).count("link"),
+        "omitted_sensitive": list(t.get("omitted", {}).values()).count("sensitive"),
         "inBytes": t["input_bytes"],
         "outBytes": t["output_bytes"],
         "reviewed": t.get("reviewed"),
@@ -281,10 +397,39 @@ def unit_metrics(rows, previous):
     return result
 
 
+def strata_status(e):
+    a = e.providers.adapters.get("strata")
+    if a is None:
+        return None
+    opts = e.providers.options("strata")
+    state = e.providers.pool(a)
+    health = (
+        "DISABLED"
+        if not opts["enabled"]
+        else "PAUSED"
+        if opts["paused"] or opts["draining"]
+        else state["state"]
+        if state["state"] != "CLOSED"
+        else a.probe(e.cfg)
+    )
+    jobs = [j for j in e.all() if j.get("provider") == "strata"]
+    return {
+        "health": health,
+        "active": sum(
+            j["status"] == "RUNNING" and j["owner"] == "strata" for j in jobs
+        ),
+        "queued": sum(j["status"] in {"QUEUED", "WAITING_FOR_PROVIDER"} for j in jobs),
+        "metrics": a.metrics if not a.node or not a.node.reason() else {},
+        "node": a.node.projection() if a.node else None,
+    }
+
+
 def app_for(e, frontend=None, live=False):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     auth = Access()
     e.pair = auth.pair
+    e.desktop_session = auth.desktop_session
+    e.desktop_generation = auth.desktop_generation
     cached = [0, []]
     previous = {}
 
@@ -383,18 +528,36 @@ def app_for(e, frontend=None, live=False):
         readings = limits.snapshots(e)
         listing = profile_api.list_projects(e, cached[1])
         for item in listing:
-            if item["id"] == "locomote":
+            item["memory_allowed"] = bool(
+                not item["archived"]
+                and (
+                    item["allowed"] or item.get("cloud_reason") == "PROFILE_RESTRICTED"
+                )
+            )
+            item["strata_allowed"] = bool(
+                not item["archived"] and e.providers.strata_allowed(item["id"])
+            )
+            if item["archived"]:
+                item["strata_reason"] = "ARCHIVED"
+            elif not item["strata_allowed"] and not item.get("strata_reason"):
+                item["strata_reason"] = "NO_PROJECT_GRANT_OR_INVALID_ROOT"
+            if item["id"] == "vehicledemo":
                 state = game_api.flag(e)
                 if state:
-                    item["locomote"] = state == "ok"
+                    item["vehicledemo"] = state == "ok"
                     item["map_status"] = state
         return {
             "projects": listing,
+            "strata": strata_status(e),
             "codex_usage": usage.codex_usage(e),
+            "model_usage": usage.breakdown(e),
+            "supervision": supervision.status(e),
+            "worker_limits": readings.get("codex_worker"),
             "codex_limits": readings.get("codex", {"at": 0, "windows": []}),
+            "quota_refresh_seconds": e.cfg.quota_refresh_seconds,
             "kimi_snapshot": readings.get("kimi", {"at": 0, "windows": []}),
             "tasks": board.project_tasks(
-                e, [view(t) for t in e.all() if not t.get("cleaned")]
+                e, [view(t, e.cfg) for t in e.all() if not t.get("cleaned")]
             ),
             "request_events": dict(
                 e.db.execute(
@@ -422,6 +585,63 @@ def app_for(e, frontend=None, live=False):
             require(cfg.state == e.root, "state changed")
             e.cfg = cfg
 
+    from . import file_view, git_center, memory, order, provider_api
+
+    file_view.mount(app, e, auth, current_config)
+    memory.mount(app, e, auth, current_config)
+
+    ready_limit = asyncio.Semaphore(2)
+
+    @app.get("/api/readiness/{pid}")
+    async def readiness(pid: str, r: Request):
+        if auth.check(r)["role"] != "control":
+            raise HTTPException(403, "control required")
+        current_config()
+        from .engine import failure_reason
+
+        try:
+            project = e.project(pid)
+            require(not e.archived(pid), "archived")
+            allowed = cloud.summary(e, pid, profiles.stored(e, pid)[1])["allowed"]
+            require(allowed, "unavailable")
+            limit = e.cfg.bound
+        except (ValueError, KeyError, OSError):
+            raise HTTPException(409, "Unavailable project") from None
+
+        def inspect():
+            skipped = {}
+            result = {
+                "level": "controlled",
+                "allowed": True,
+                "tests": bool(project.test),
+                "partial": False,
+                "proposal_only": not project.test,
+                "links": 0,
+                "sensitive": 0,
+                "reason": None,
+                "head": "",
+                "policy_safe": True,
+            }
+            try:
+                result["head"] = trees.pinned(project)[0]
+                trees.snapshot(project, result["head"], limit, omitted=skipped)
+                result.update(
+                    links=list(skipped.values()).count("link"),
+                    sensitive=list(skipped.values()).count("sensitive"),
+                    partial=bool(skipped),
+                    proposal_only=bool(skipped or not project.test),
+                )
+            except (ValueError, RuntimeError, OSError) as exc:
+                result["reason"] = failure_reason(exc)
+            return result
+
+        async with ready_limit:
+            return await asyncio.to_thread(inspect)
+
+    order.mount(app, e, auth, current_config)
+
+    provider_api.mount(app, e, auth, current_config)
+    git_center.mount(app, e, auth, current_config)
     game_api.mount(app, e, auth, current_config)
 
     @app.get("/api/profiles/{pid}")
@@ -447,14 +667,52 @@ def app_for(e, frontend=None, live=False):
         cached[0] = 0
         return result
 
+    @app.get("/api/output/{i}")
+    async def output(i: str, r: Request, index: int = -1):
+        auth.check(r)
+        current_config()
+        t = e.task(i)
+        if not (-1 <= index < t.get("artifact_count", 0)):
+            raise HTTPException(404)
+        path = e.folder(i) / ("check.log" if index == -1 else f"artifact-{index}.txt")
+        if (
+            not path.is_file()
+            or path.is_symlink()
+            or time.time() - path.stat().st_mtime > 86400 * e.cfg.log_retention
+        ):
+            raise HTTPException(404)
+        with path.open("rb") as f:
+            raw = f.read(4096).decode(errors="replace")
+        import re
+
+        return {"output": public(re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", raw))}
+
+    @app.post("/api/review/{i}/acknowledge")
+    async def acknowledge(i: str, r: Request, x: Acknowledgement):
+        auth.check(r, True)
+        current_config()
+        try:
+            e.acknowledge(
+                i,
+                x.project,
+                x.expected_revision,
+                x.expected_updated,
+                proposal_only=x.proposal_only,
+            )
+        except (ValueError, KeyError, OSError) as exc:
+            raise HTTPException(409, "review unavailable") from exc
+        return {"ok": True}
+
     @app.get("/api/review/{i}")
-    async def review(i: str, r: Request, offset: int = 0):
+    async def review(i: str, r: Request, offset: int = 0, revision: str | None = None):
         auth.check(r)
         if offset < 0:
             raise HTTPException(400)
         e.task(i)
         with e.lock(i):
             t = e.task(i)
+            if revision and revision != t.get("result_revision"):
+                raise HTTPException(409, "result changed")
             report = e.report(t)
             diff = ""
             if t.get("result_revision"):
@@ -466,6 +724,23 @@ def app_for(e, frontend=None, live=False):
                 "criteria": [public(x) for x in t["criteria"]],
                 "history": [[h[0], h[1], public(h[2])] for h in t["history"]],
                 "claims": {k: public(v) for k, v in report["untrusted_claims"].items()},
+                "inspections": [
+                    {
+                        "at": entry["at"],
+                        "provider": entry["provider"],
+                        "end": entry.get("end"),
+                        "selected": entry["inspection"]["selected"],
+                        "skills_read": entry["inspection"]["skills_read"],
+                        "prompt_skills": entry["inspection"].get("prompt_skills", []),
+                        "files_read": [
+                            public(name, 512)
+                            for name in entry["inspection"]["files_read"]
+                        ],
+                        "static_read": entry["inspection"]["static_read"],
+                    }
+                    for entry in report.get("inspection_history", [])
+                    if entry.get("inspection")
+                ],
                 "diff": public(diff[offset : offset + 1000]),
                 "next": offset + 1000 if len(diff) > offset + 1000 else None,
                 "tests": [
@@ -510,9 +785,13 @@ def app_for(e, frontend=None, live=False):
                 await discovery.scan(e)
             elif a.action == "codex_limits":
                 await limits.refresh(e)
+            elif a.action == "kimi_limits":
+                await limits.refresh_kimi(e)
             elif a.action == "kimi_snapshot":
                 limits.manual(e, a.windows)
             elif a.action == "logout":
+                if session is auth.sessions.get(auth.desktop_cookie):
+                    auth.desktop_cookie = None
                 session["expires"] = 0
             else:
                 perform(e, a)

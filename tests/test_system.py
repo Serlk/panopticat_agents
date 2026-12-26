@@ -140,7 +140,7 @@ async def test_breaker(e):
         e2 = Engine(e.cfg, e.cwd)
         t2 = await submit(e2)
         assert e2.availability()["state"] == "OPEN"
-        assert t["owner"] == t2["owner"] == "codex" and len(calls) == 1
+        assert t["owner"] == t2["owner"] == "unassigned" and len(calls) == 1
         e2.db.execute("UPDATE breaker SET next=1")
         assert e2.availability()["state"] == "HALF_OPEN"
 
@@ -151,7 +151,7 @@ async def test_breaker(e):
             assert (await submit(e2, kind="research"))["status"] == "COMPLETED"
         assert (
             e.availability()["state"] == "CLOSED"
-            and e.task(t["task_id"])["owner"] == "codex"
+            and e.task(t["task_id"])["owner"] == "unassigned"
         )
 
 
@@ -194,7 +194,7 @@ async def test_safe_feedback(e):
             e.feedback(i, "revise")
             await e.live[i]
         assert seen == [None, "session", "session", "session"]
-        assert e.feedback(i, "more")["owner"] == "codex"
+        assert e.feedback(i, "more")["owner"] == "unassigned"
 
 
 @run
@@ -329,7 +329,7 @@ async def test_partial(e):
     with patch.object(runtime, "invoke", midway):
         t = await submit(e)
         i = t["task_id"]
-        assert t["owner"] == "codex"
+        assert t["owner"] == "unassigned"
         with pytest.raises(ValueError):
             await e.takeover(i, "false")
         pages(e, i)
@@ -338,7 +338,9 @@ async def test_partial(e):
         with pytest.raises(ValueError):
             e.apply(i, r["result_revision"])
         assert (await e.test(i))["exit"] == 0
-        e.approve(i, r["result_revision"], "inspected partial and fix")
+        with pytest.raises(ValueError,match="independent reviewer"):
+            e.approve(i,r["result_revision"],"author cannot review")
+        e._approve(i,r["result_revision"],"inspected partial and fix","human")
         e.apply(i, r["result_revision"])
         assert "# part" in (e.cwd / "app.py").read_text()
 
@@ -387,7 +389,7 @@ async def test_parallel_quota(e):
         await asyncio.wait_for(asyncio.gather(*e.live.values()), 5)
         monitor.cancel()
         assert all(
-            e.task(i)["owner"] == "codex" and e.task(i)["reason"] == "quota"
+            e.task(i)["owner"] == "unassigned" and e.task(i)["reason"] == "quota"
             for i in ids
         )
 
@@ -477,8 +479,9 @@ async def test_failure_modes(e):
 
         with patch.object(runtime, "invoke", fail):
             t = await submit(e)
-            assert t["reason"] == reason and t["owner"] == "codex"
+            assert t["reason"] == reason and t["owner"] == "unassigned"
             assert e.availability()["state"] == "OPEN"
+            assert e.cancel(t["task_id"])["status"]=="CANCELLED"
             if reason == "auth":
                 e.auth_restored()
             else:

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -42,12 +43,55 @@ def send(obj, sid=None):
             ).encode()
             + b"\n"
         )
+        if (
+            obj.get("hook_event_name") == "UserPromptSubmit"
+            and not sid
+            and not obj.get("agent_id")
+        ):
+            with s.makefile("rb") as stream:
+                return hook_context(json.loads(stream.readline(1024)))
         s.recv(1024)
+    return None
+
+
+def hook_context(reply):
+    if not isinstance(reply, dict) or reply.get("ok") is not True:
+        return None
+    info = reply.get("result")
+    if not isinstance(info, dict) or not re.fullmatch(
+        r"chat-[a-f0-9]{12}", str(info.get("new"))
+    ):
+        return None
+    previous = ""
+    if (
+        re.fullmatch(r"chat-[a-f0-9]{12}", str(info.get("previous")))
+        and info.get("phase")
+        in ("planning", "implementation", "testing", "review", "blocked")
+        and type(info.get("version")) is int
+        and 0 < info["version"] < 10**9
+    ):
+        previous = (
+            f" If continuing the same work use {info['previous']} "
+            f"({info['phase']}, version {info['version']})."
+        )
+    message = (
+        "Panopticat: delegate independent work via kimi-worker project_delegate (auto, "
+        f"chat_ref={info['new']}, scoped paths). Return task IDs. "
+        f"For substantive primary work use project_progress key={info['new']} version 0 at real stage changes."
+        f"{previous} Keep key, safe short title and returned version. "
+        "Skip questions, duplicated worker tasks and unavailable tools. No transcript. Done only after verification."
+    )
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": message,
+        }
+    }
 
 
 def safe(obj, sid=None):
     try:
-        send(obj, sid)
+        return send(obj, sid)
     except (ValueError, OSError, AttributeError, TypeError):
         pass
 
@@ -81,6 +125,8 @@ if __name__ == "__main__":
             raise SystemExit(p.wait())
     elif not os.environ.get("PANOPTICAT_MANAGED"):
         try:
-            safe(json.loads(sys.stdin.buffer.read(1048576)))
+            response = safe(json.loads(sys.stdin.buffer.read(1048576)))
+            if response:
+                print(json.dumps(response))
         except (ValueError, TypeError):
             pass

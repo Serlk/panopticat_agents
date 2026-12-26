@@ -292,3 +292,42 @@ async def test_scan_button(e):
                 ).status_code == 200
                 projects = (await c.get("/api/monitor")).json()["projects"]
                 assert len(projects) == 2 and not projects[1]["allowed"]
+
+
+def test_launch_from_plan_is_atomic_and_idempotent(e):
+    e.register(e.cwd, "demo")
+    a = Action(
+        action="card_create",
+        id="demo",
+        request_id="a" * 32,
+        card={"title": "Test", "criteria": "Test", "owner": "codex"},
+    )
+    perform(e, a)
+    assert not e.all()
+    key = "card-" + a.request_id
+    launch = Action(
+        action="card_launch",
+        id=key,
+        version=1,
+        request_id="b" * 32,
+        card={"title": "Test", "criteria": "Test", "owner": "auto", "status": "READY"},
+    )
+    with patch.object(e, "start") as start:
+        with (
+            patch.object(e, "save", side_effect=ValueError("test rollback")),
+            pytest.raises(ValueError),
+        ):
+            perform(e, launch)
+        assert board.lookup(e, key)["version"] == 1 and not e.all()
+        perform(e, launch)
+        perform(e, launch)
+        assert start.call_count == 1 and board.lookup(e, key) is None
+        assert e.all()[0]["phase"] == "plan"
+        with pytest.raises(ValueError):
+            perform(e, launch.model_copy(update={"request_id": "c" * 32}))
+        fresh = launch.model_copy(
+            update={"id": "demo", "version": 0, "request_id": "d" * 32}
+        )
+        perform(e, fresh)
+        perform(e, fresh)
+        assert start.call_count == 2

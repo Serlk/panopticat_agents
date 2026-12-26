@@ -16,8 +16,8 @@ async def main():
         e.cfg.task_timeout = 120
         run = runtime.run
 
-        async def observed(*args):
-            code, out, err = await run(*args)
+        async def observed(*args, **kwargs):
+            code, out, err = await run(*args, **kwargs)
             if "/kimi" in args[1]:
                 print("carrier", code, len(out), "stderr bytes", len(err))
                 if code:

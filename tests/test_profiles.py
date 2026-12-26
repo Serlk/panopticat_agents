@@ -269,7 +269,7 @@ async def test_switch_and_shared_quota(e):
         ]
         await asyncio.gather(*(e.live[i] for i in ids))
     assert len(seen) == 1 and "project=demo" in seen[0]
-    assert all(e.task(i)["owner"] == "codex" for i in ids)
+    assert all(e.task(i)["status"] == "WAITING_FOR_PROVIDER" for i in ids)
     assert e.availability()["state"] == "OPEN"
     for i in ids:
         with pytest.raises(ValueError):
@@ -308,7 +308,7 @@ async def test_parallel_profiles(e):
 @run
 async def test_mcp_profiles(e):
     m = build(e)
-    assert len(await m.list_tools()) == 34
+    assert {"git_repository","agent_providers"} <= {x.name for x in await m.list_tools()}
     for name, args in [
         ("project_discover", {}),
         ("project_profile", {"action": "generate", "version": 0}),

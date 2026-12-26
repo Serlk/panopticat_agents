@@ -1,3 +1,16 @@
+# Owner opt-in for every eligible registered Git root, including future discoveries.
+# Set to ["codex", "kimi"] to enable both subscription adapters.
+registered_cloud_providers = []
+# Optional offline NPU classifier, see docs/LOCAL_ORDER.md
+local_order = false
+# Subscription only, approved projects only, no repository access.
+local_order_codex_fallback = false
+adaptive_routing = true
+codex_supervision = false
+# Optional automatic provider usage refresh. Zero disables it.
+quota_refresh_seconds = 0
+codex_included_only_confirmed = false
+local_gguf = ""
 default_mode = "BALANCED"
 max_parallel_tasks = 2
 max_review_iterations = 3
@@ -13,6 +26,12 @@ require_user_approval = false
 model_preferences = ["kimi-code/kimi-for-coding"]
 quota_cooldown = 3600
 retry_base = 60
+[strata]
+enabled = false
+model = "qwen4-35b-a3b-compact"
+request_timeout_seconds = 300
+max_turns = 6
+
 [resource_limits]
 cpu_percent = 150
 memory_mb = 1536
@@ -21,5 +40,9 @@ processes = 96
 snapshot_mb = 32
 
 [allowed_projects.demo]
+strata_readonly = false
+strata_codex_fallback = false
+# Optional explicit provider allowlist also scopes MCP content and reviewer access.
+# providers = ["kimi"]
 path = "~/.local/share/kimi-worker-demo"
 test = ["python3", "-m", "unittest", "discover", "-v"]

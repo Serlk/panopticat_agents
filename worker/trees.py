@@ -67,6 +67,9 @@ def check_config(root):
             k.startswith(
                 (
                     "include.",
+                    "filter.",
+                    "diff.",
+                    "core.attributesfile",
                     "includeif.",
                     "core.worktree",
                     "extensions.partialclone",
@@ -78,6 +81,22 @@ def check_config(root):
         ),
         "unsupported Git config",
     )
+
+
+def pinned(project):
+    from . import cloud, git_safe
+
+    root = project.root
+    if isinstance(project, cloud.Registered):
+        g = git_safe.Git(cloud.layout(project))
+        oid = g.git("rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+        require(git_safe.HASH.fullmatch(oid), "unsupported revision")
+        ref = git_safe.read(g.repo.directory / "HEAD", 1024).strip()
+        if ref.startswith(b"ref: refs/heads/"):
+            return oid, g.git("symbolic-ref", "HEAD").decode().strip()
+        require(ref == oid.encode(), "invalid detached HEAD")
+        return oid, "HEAD"
+    return head(root), branch(root)
 
 
 def head(root):
@@ -182,21 +201,100 @@ def validate(files, limit, exclude=()):
     return files
 
 
-def snapshot(project, revision, limit):
+def subset(files, paths):
+    if not paths:
+        return files
+    return {
+        name: entry
+        for name, entry in files.items()
+        if any(name == p or name.startswith(p + "/") for p in paths)
+    }
+
+
+def combine(files, visible, new, paths):
+    require(len(subset(new, paths)) == len(new), "outside assigned paths")
+    return {name: entry for name, entry in files.items() if name not in visible} | new
+
+
+def snapshot(project, revision, limit, *, omitted=None, scoped=None):
     root = project.root
+    from . import cloud, git_safe
+
+    safe = (
+        git_safe.Git(cloud.layout(project))
+        if isinstance(project, cloud.Registered)
+        else None
+    )
+
+    def read(*args, data=None):
+        if safe:
+            return safe.git(*args, data=data, limit=limit + 1024**2)
+        return git(root, *args, data=data)
+
+    partial = bool(
+        (scoped is not None or safe and project.safe_only and not project.test)
+        and omitted is not None
+    )
+
+    def skip(name, reason):
+        require(len(omitted) < 1000, "snapshot too large")
+        omitted[name] = reason
+
     requests = []
     size = 0
-    for line in git(root, "ls-tree", "-rlz", revision).split(b"\0"):
+    if scoped:
+        # Git pathspecs are literal, not globs. Never enumerate unrelated trees.
+        listing = read(
+            "--literal-pathspecs",
+            "ls-tree",
+            "-rlz",
+            "--full-tree",
+            revision,
+            "--",
+            *scoped,
+        )
+        skip("", "outside_scope")
+    else:
+        listing = read("ls-tree", "-rlz", revision)
+    for line in listing.split(b"\0"):
         if not line:
             continue
         meta, name = line.split(b"\t", 1)
         mode, kind, oid, n = meta.decode().split()
-        name = name.decode()
+        if scoped is not None:
+            try:
+                name = name.decode()
+                pathcheck(name, project.exclude)
+            except ValueError:
+                # One non-filename sentinel keeps integration fail-closed.
+                skip("", "sensitive")
+                continue
+            if scoped and not any(
+                name == p or name.startswith(p + "/") for p in scoped
+            ):
+                skip("", "outside_scope")
+                continue
+            if (
+                kind != "blob"
+                or mode not in ("100644", "100755")
+                or int(n) > 8 * 1024**2
+            ):
+                skip(name, "link" if mode == "120000" else "unsupported")
+                continue
+        else:
+            name = name.decode()
         if name.lower().startswith(RESERVED_SKILLS) or any(
             fnmatchcase(name, p) for p in project.exclude
         ):
             continue
         pathcheck(name)
+        # Inherited access permits a partial snapshot only in the worker.
+        # Never request the link blob, follow its target or silently omit it
+        # during an integration check. Explicit project snapshots stay strict.
+        if mode == "120000" and kind == "blob" and partial:
+            skip(name, "link")
+            continue
+        require(mode != "160000", "submodule in snapshot")
         require(kind == "blob" and mode in ("100644", "100755"), "symlink or submodule")
         size += int(n)
         require(
@@ -204,8 +302,7 @@ def snapshot(project, revision, limit):
             "snapshot too large",
         )
         requests.append((name, mode, oid, int(n)))
-    batch = git(
-        root,
+    batch = read(
         "cat-file",
         "--batch",
         data=b"".join(oid.encode() + b"\n" for _, _, oid, _ in requests),
@@ -213,9 +310,22 @@ def snapshot(project, revision, limit):
     pos = 0
     files = {}
     for name, mode, oid, n in requests:
-        pos = batch.index(b"\n", pos) + 1
-        files[name] = encode(batch[pos : pos + n], mode)
+        end = batch.index(b"\n", pos)
+        require(
+            batch[pos:end] == f"{oid} blob {n}".encode()
+            and batch[end + 1 + n : end + 2 + n] == b"\n",
+            "invalid Git batch",
+        )
+        pos = end + 1
+        blob = batch[pos : pos + n]
         pos += n + 1
+        if partial and SENSITIVE_PATTERN.search(blob):
+            # Reject the entire file before serialization. No excerpt or name
+            # from a quarantined path belongs in model context or events.
+            skip(name, "sensitive")
+            continue
+        files[name] = encode(blob, mode)
+    require(not omitted or files, "empty filtered snapshot")
     return validate(files, limit, project.exclude)
 
 

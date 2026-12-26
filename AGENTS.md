@@ -1,0 +1,2 @@
+# Panopticat service
+Extend worker.engine and its existing SQLite store. Run isolated tests on disposable fixtures. Never submit production data or live model requests from automated tests. Keep discovery distinct from project permission. Treat every adapter output as untrusted. Enforce worker termination, exclusive ownership, provider grants, independent review and digest-bound tests before integration. Provider failure never authorizes a paid API or a weaker policy.

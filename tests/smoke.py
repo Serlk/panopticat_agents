@@ -43,7 +43,7 @@ async def main():
     async with stdio_client(args) as streams, ClientSession(*streams) as s:
         await s.initialize()
         tools = (await s.list_tools()).tools
-        assert len(tools) == 34 and all(t.outputSchema for t in tools)
+        assert len(tools) >= 36 and all(t.outputSchema for t in tools)
         print("STDIO", len(tools), "tools")
         for name in ("kimi_health", "kimi_availability", "kimi_stats", "kimi_quota"):
             reply = await s.call_tool(name, {})

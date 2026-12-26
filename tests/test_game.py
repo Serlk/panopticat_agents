@@ -20,13 +20,13 @@ from .test_system import run
 def fixture_map():
     return {
         "schema": 1,
-        "project": "locomote",
+        "project": "vehicledemo",
         "views": dict(g.VIEWS),
         "preview_images": list(g.IMAGES.values()),
-        "skills": {"locomote-test": ["native/a.cpp"]},
+        "skills": {"vehicledemo-test": ["native/a.cpp"]},
         "subsystems": {
             "rail": {
-                "skill": "locomote-test",
+                "skill": "vehicledemo-test",
                 "paths": ["native/a.cpp"],
                 "depends_on": [],
             }
@@ -91,7 +91,7 @@ def test_bad_map(bad):
     if bad == "images":
         m["preview_images"].pop()
     if bad == "scheme":
-        m["skills"]["locomote-test"] = ["game/%2e%2e/x"]
+        m["skills"]["vehicledemo-test"] = ["game/%2e%2e/x"]
     with pytest.raises(ValueError):
         g.parse(json.dumps(m).encode())
 
@@ -237,7 +237,7 @@ async def test_game_http(e):
         base_url=ORIGIN,
         headers={"Origin": ORIGIN},
     ) as c:
-        api = "/api/locomote"
+        api = "/api/vehicledemo"
         assert (await c.get(api)).status_code == 401
         code = (await c.post("/api/session", json={})).json()["code"]
         e.pair({"code": code, "role": "read"})
@@ -269,7 +269,7 @@ def event(seq, kind="RUN_OBSERVED", task="a", rev="a", agent="kimi", **kw):
         "timestamp": seq + 10,
         "source": "orchestrator",
         "agent_id": agent + "-fixture",
-        "project_id": "locomote",
+        "project_id": "vehicledemo",
         "schema_version": 1,
         "task_id": task,
         "sanitized_payload": {
@@ -304,13 +304,13 @@ def test_parallel_and_fallback():
         "SKILL_ACTIVATED",
         agent="codex",
         run_id="codex-attempt",
-        skill="locomote-test",
+        skill="vehicledemo-test",
     )
     rows = activity.observed(
         [first, second, handoff, fallback, activated], fixture_map()
     )
     assert [r["state"] for r in rows] == ["HANDED_OFF", "RUNNING", "RUNNING"]
-    assert rows[-1]["fallback"] and rows[-1]["skills"] == ["locomote-test"]
+    assert rows[-1]["fallback"] and rows[-1]["skills"] == ["vehicledemo-test"]
     assert not rows[0]["skills"]
 
 

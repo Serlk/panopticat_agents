@@ -1,6 +1,7 @@
 """Non-executable planning data and observation projections in the orchestrator DB."""
 
 import json
+import re
 import time
 import uuid
 from typing import Literal
@@ -17,7 +18,7 @@ class Card(Strict):
     milestone: str | None = Field(default=None, max_length=100)
     title: str = Field(min_length=1, max_length=240)
     criteria: str = Field(default="", max_length=1000)
-    owner: Literal["unassigned", "kimi", "codex"] = "unassigned"
+    owner: Literal["unassigned", "kimi", "codex", "strata", "auto"] = "unassigned"
     status: Literal[
         "CREATED", "READY", "IN_PROGRESS", "BLOCKED", "COMPLETED", "CANCELLED"
     ] = "CREATED"
@@ -54,115 +55,210 @@ def active(e, pid):
     return row[0]
 
 
+def prepare(e, a):
+    now = time.time()
+    creating = a.action == "card_create"
+    if creating:
+        identifier = "card-" + (a.request_id or uuid.uuid4().hex)
+        if a.request_id:
+            existing = e.db.execute(
+                "SELECT project,body FROM cards WHERE id=?", (identifier,)
+            ).fetchone()
+            if existing:
+                require(
+                    existing["project"] == a.id
+                    and a.card
+                    and all(
+                        json.loads(existing["body"]).get(k) == v
+                        for k, v in a.card.model_dump().items()
+                    ),
+                    "duplicate request",
+                )
+                return
+        x = {
+            "task_id": identifier,
+            "project": a.id,
+            "source": "manual",
+            "created": now,
+            "history": [],
+            "status": None,
+        }
+    else:
+        x = lookup(e, a.id)
+        require(
+            x and x["source"] == "manual" and x["version"] == a.version,
+            "stale card",
+        )
+    pid = x["project"]
+    root = active(e, pid)
+    fields = a.card
+    require(
+        fields
+        and fields.title.strip()
+        and all(public(v) == v for v in (fields.title, fields.criteria)),
+        "unsafe content",
+    )
+    if fields.milestone:
+        info = json.loads(
+            e.db.execute("SELECT info FROM registry WHERE id=?", (pid,)).fetchone()[0]
+        )
+        require(fields.milestone in info["milestones"], "unknown milestone")
+    if fields.owner == "strata":
+        require(e.providers.strata_allowed(pid), "Strata not allowed")
+    if fields.owner == "kimi":
+        require(
+            str(e.project(pid).root) == root
+            and profiles.stored(e, pid)[1].kimi_enabled,
+            "not allowed",
+        )
+    if not creating:
+        require(fields.parent_id == x.get("parent_id"), "immutable parent")
+    elif fields.parent_id:
+        parent = lookup(e, fields.parent_id)
+        if not parent:
+            parent = e.task(fields.parent_id)
+        require(parent["project"] == pid, "foreign parent")
+    if fields.status != x["status"]:
+        x["history"].append([now, fields.status])
+    x.update(**fields.model_dump(), updated=now)
+    return x
+
+
+def persist(e, x):
+    creating = not x.get("version")
+    if creating:
+        require(
+            not e.db.execute(
+                "SELECT 1 FROM cards WHERE id=?", (x["task_id"],)
+            ).fetchone(),
+            "duplicate card",
+        )
+    else:
+        stored = lookup(e, x["task_id"])
+        require(
+            stored
+            and stored["version"] == x["version"]
+            and stored["project"] == x["project"],
+            "stale card",
+        )
+    save(e, x)
+    e.emit(
+        "CARD_CREATED" if creating else "CARD_UPDATED",
+        x,
+        source="web",
+        agent="board",
+        payload={"status": x["status"]},
+    )
+
+
 def edit(e, a):
     with e.transaction():
-        now = time.time()
-        creating = a.action == "card_create"
-        if creating:
-            identifier = "card-" + (a.request_id or uuid.uuid4().hex)
-            if a.request_id:
-                existing = e.db.execute(
-                    "SELECT project,body FROM cards WHERE id=?", (identifier,)
-                ).fetchone()
-                if existing:
-                    require(
-                        existing["project"] == a.id
-                        and a.card
-                        and all(
-                            json.loads(existing["body"]).get(k) == v
-                            for k, v in a.card.model_dump().items()
-                        ),
-                        "duplicate request",
-                    )
-                    return
-            x = {
-                "task_id": identifier,
-                "project": a.id,
-                "source": "manual",
-                "created": now,
-                "history": [],
-                "status": None,
-            }
-        else:
-            x = lookup(e, a.id)
-            require(
-                x and x["source"] == "manual" and x["version"] == a.version,
-                "stale card",
-            )
-        pid = x["project"]
-        root = active(e, pid)
-        fields = a.card
+        x = prepare(e, a)
+        if x:
+            persist(e, x)
+
+
+def launch(e, a):
+    # No backlog scan. One authenticated action queues exactly one reviewed draft.
+    require(a.request_id and a.card and a.card.status == "READY", "launch fields")
+    creating = a.version == 0
+    key = "card-" + a.request_id if creating else a.id
+    row = e.db.execute("SELECT * FROM cards WHERE id=?", (key,)).fetchone()
+    if row and row["job_id"]:
+        body = json.loads(row["body"])
         require(
-            fields
-            and fields.title.strip()
-            and all(public(v) == v for v in (fields.title, fields.criteria)),
-            "unsafe content",
+            row["version"] == a.version + 1
+            and body.get("launch_id") == a.request_id
+            and (not creating or row["project"] == a.id)
+            and all(body.get(k) == v for k, v in a.card.model_dump().items()),
+            "stale launch",
         )
-        if fields.milestone:
-            info = json.loads(
-                e.db.execute("SELECT info FROM registry WHERE id=?", (pid,)).fetchone()[
-                    0
-                ]
-            )
-            require(fields.milestone in info["milestones"], "unknown milestone")
-        if fields.owner == "kimi":
-            require(
-                pid in e.cfg.allowed_projects
-                and str(e.project(pid).root) == root
-                and profiles.stored(e, pid)[1].kimi_enabled,
-                "not allowed",
-            )
-        if not creating:
-            require(fields.parent_id == x.get("parent_id"), "immutable parent")
-        elif fields.parent_id:
-            parent = lookup(e, fields.parent_id)
-            if not parent:
-                parent = e.task(fields.parent_id)
-            require(parent["project"] == pid, "foreign parent")
-        if fields.status != x["status"]:
-            x["history"].append([now, fields.status])
-        x.update(**fields.model_dump(), updated=now)
-        save(e, x)
-        e.emit(
-            "CARD_CREATED" if creating else "CARD_UPDATED",
-            x,
-            source="web",
-            agent="board",
-            payload={"status": x["status"]},
-        )
+        return
+    require(not creating or not row, "duplicate card")
+    x = prepare(
+        e, a.model_copy(update={"action": "card_create" if creating else "card_update"})
+    )
+    require(x and x["criteria"].strip(), "missing criteria")
+    x["launch_id"] = a.request_id
+    enqueue(e, x, draft=True)
 
 
 def dispatch(e, a):
     x = lookup(e, a.id)
+    require(x and x["version"] == a.version, "stale card")
+    enqueue(e, x)
+
+
+def enqueue(e, x, *, draft=False):
     require(
         x
         and x["source"] == "manual"
-        and x["version"] == a.version
-        and x["owner"] == "kimi"
+        and x["owner"] in ("kimi", "strata", "codex", "auto")
         and x["status"] == "READY"
         and x["criteria"].strip(),
         "not ready",
     )
     pid = x["project"]
-    require(active(e, pid) == str(e.project(pid).root), "project mismatch")
-    require(profiles.stored(e, pid)[1].kimi_enabled, "delegation disabled")
+    require(
+        active(e, pid)
+        == str(
+            (e.read_project(pid) if x["owner"] == "strata" else e.project(pid)).root
+        ),
+        "project mismatch",
+    )
+    profile = profiles.stored(e, pid)[1]
+    require(profile.lifecycle_stage not in ("PAUSED", "ARCHIVED"), "project paused")
+    if x["owner"] == "strata":
+        opts = e.options()
+        state = e.providers.options("strata")
+        require(
+            not opts["paused"]
+            and not opts["force_codex"]
+            and state["enabled"]
+            and not state["paused"]
+            and not state["draining"],
+            "Strata paused",
+        )
+        e.submit(
+            Job(
+                project=pid,
+                task=x["title"],
+                criteria=[x["criteria"]],
+                kind="analyze",
+                provider="strata",
+                role="researcher",
+                local_only=True,
+                milestone=x.get("milestone"),
+            ),
+            card=x,
+            draft=draft,
+        )
+        return
+    provider = x["owner"]
+    require(
+        provider == "auto" or provider in e.project(pid).providers,
+        "provider not permitted",
+    )
+    require(provider != "kimi" or profile.kimi_enabled, "delegation disabled")
     opts = e.options()
     require(
         not opts["paused"]
-        and not opts["pause_kimi"]
-        and not opts["force_codex"]
-        and e.availability()["state"] == "CLOSED",
+        and (
+            provider != "kimi" or (not opts["pause_kimi"] and not opts["force_codex"])
+        ),
         "not available",
     )
     e.submit(
         Job(
             project=pid,
+            provider=provider,
             task=x["title"],
             criteria=[x["criteria"]],
             mode="SAFE",
             milestone=x.get("milestone"),
         ),
         card=x,
+        draft=draft,
     )
 
 
@@ -286,3 +382,121 @@ def project_tasks(e, workers, project=None):
             x["planning_parent"] = x["parent_id"]
             x["parent_id"] = links[x["parent_id"]]
     return workers + cards
+
+
+def progress(e, pid, key, title, stage, version):
+    """One explicitly reported work item per project/key, never executable."""
+    import hashlib
+
+    stages = {
+        "planning": "CREATED",
+        "implementation": "IN_PROGRESS",
+        "testing": "IN_PROGRESS",
+        "review": "REVIEW_PENDING",
+        "blocked": "BLOCKED",
+        "done": "COMPLETED",
+        "cancelled": "CANCELLED",
+    }
+    require(
+        re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", key)
+        and public(key) == key
+        and (stage in stages or stage == "status"),
+        "invalid progress",
+    )
+    with e.transaction():
+        root = active(e, pid)
+        ident = (
+            "progress-" + hashlib.sha256((root + "/" + key).encode()).hexdigest()[:32]
+        )
+        prev = lookup(e, ident)
+        if stage == "status":
+            if not prev:
+                return {"id": ident, "stage": "unknown", "version": 0}
+            require(
+                prev["project"] == pid and prev["source"] == "progress",
+                "not a chat report",
+            )
+            return {
+                "id": ident,
+                "stage": prev["phase"],
+                "version": prev["version"],
+                "title": prev["title"],
+            }
+        require(
+            0 < len(title.strip()) <= 150
+            and title.isprintable()
+            and public(title) == title,
+            "unsafe title",
+        )
+        now = time.time()
+        if prev:
+            require(
+                prev["project"] == pid and prev["source"] == "progress",
+                "not a chat report",
+            )
+            if prev["phase"] == stage and prev["title"] == title:
+                return {"id": ident, "stage": stage, "version": prev["version"]}
+        require(version == (prev["version"] if prev else 0), "stale report")
+        row = prev or {
+            "task_id": ident,
+            "source": "progress",
+            "owner": "codex",
+            "project": pid,
+            "created": now,
+            "history": [],
+        }
+        # A suggested key is a correlation reference only, never an identity
+        # credential. Match the exact observed turn inside the same project.
+        if not prev and re.fullmatch(r"chat-[0-9a-f]{12}", key):
+            origin = lookup(e, "turn-" + key[5:])
+            require(
+                origin and origin["source"] == "codex" and origin["project"] == pid,
+                "unmatched chat turn",
+            )
+            row["session"] = origin["session"]
+        row.update(
+            progress_key=key,
+            phase=stage,
+            title=title,
+            updated=now,
+            status=stages[stage],
+            summary=stage,
+            kind="progress",
+        )
+        row["history"] = (row["history"] + [[now, stages[stage]]])[-80:]
+        row["reports"] = (row.get("reports", []) + [[now, stage]])[-80:]
+        save(e, row)
+        e.emit(
+            "CARD_UPDATED" if prev else "CARD_CREATED",
+            row,
+            source="codex",
+            agent="codex-mcp",
+            payload={"stage": stage, "status": row["status"]},
+        )
+    return {"id": ident, "stage": stage, "version": version + 1}
+
+
+def report_hint(e, pid, turn):
+    """Only correlation IDs and observed phases, never model or repository text."""
+    from . import registry
+
+    if (
+        e.archived(pid)
+        or not registry.permit(e, pid)
+        or not e.providers.data_allowed({"project": pid}, "codex", client=True)
+    ):
+        return None
+    hint = {"new": "chat-" + turn["task_id"].removeprefix("turn-")}
+    last = e.db.execute(
+        """
+        SELECT json_extract(body,'$.progress_key'),json_extract(body,'$.phase'),version
+        FROM cards WHERE project=? AND id GLOB 'progress-*' AND job_id IS NULL
+          AND json_extract(body,'$.session')=?
+          AND json_extract(body,'$.source')='progress'
+        ORDER BY json_extract(body,'$.updated') DESC LIMIT 1
+        """,
+        (pid, turn["session"]),
+    ).fetchone()
+    if last and last[1] not in ("done", "cancelled"):
+        hint.update(previous=last[0], phase=last[1], version=last[2])
+    return hint

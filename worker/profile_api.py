@@ -35,8 +35,12 @@ def stage(e, pid, value, expected, actor):
 
 
 def summary(e, pid):
+    from . import cloud
+
     version, p = pf.stored(e, pid)
+    access = cloud.summary(e, pid, p)
     return {
+        **access,
         "profile_version": version,
         "project_type": p.project_type,
         "group": p.group,
@@ -49,6 +53,7 @@ def summary(e, pid):
             p.safe
             or e.cfg.default_mode == "SAFE"
             or pf.templates()[p.project_type].safe
+            or access["cloud_default"]
             or (pid in e.cfg.allowed_projects and e.cfg.allowed_projects[pid].safe_only)
         ),
     }
@@ -103,7 +108,7 @@ def detail(e, pid, version=None):
     knowledge = {"documents": p.knowledge, "stale": True}
     if registry.permit(e, pid):
         try:
-            knowledge["stale"] = trees.head(e.project(pid).root) != p.verified_revision
+            knowledge["stale"] = trees.pinned(e.project(pid))[0] != p.verified_revision
         except (ValueError, OSError):
             pass
     return {
@@ -145,7 +150,7 @@ def brief(e, pid):
         "project_type": p.project_type,
         "profile_version": n,
         "stage": p.lifecycle_stage,
-        "kimi": registry.permit(e, pid) and p.kimi_enabled and not e.archived(pid),
+        "kimi": registry.permit(e, pid) and "kimi" in summary(e, pid)["providers"],
         "role": p.codex_role,
         "tools": context.tools(pf.effective(e, p)["values"]["tools"]),
         "knowledge": p.knowledge[:5],
@@ -155,6 +160,32 @@ def brief(e, pid):
 
 
 def install(e, tool):
+    @tool
+    def project_progress(
+        key: str,
+        stage: Literal[
+            "planning",
+            "implementation",
+            "testing",
+            "review",
+            "blocked",
+            "done",
+            "cancelled",
+            "status",
+        ],
+        title: str = "",
+        version: int = 0,
+    ) -> dict[str, object]:
+        """Report substantive work from the primary chat at start and real stage transitions, without delegation. Use the hook key if supplied. Skip routine questions and worker duplicates. Use stage=status to recover the version by key. To update supply title and previous version. No secrets or transcript. Reported status never approves changes."""
+        pid = registry.current(e)
+        require(
+            pid
+            and registry.permit(e, pid)
+            and e.providers.data_allowed({"project": pid}, "codex", client=True),
+            "not permitted",
+        )
+        return board.progress(e, pid, key, title, stage, version)
+
     @tool
     def project_discover() -> dict[str, object]:
         """Resolve this client's nearest repository and compact active profile."""
@@ -226,6 +257,10 @@ def install(e, tool):
                         "depends_on",
                         "parent_id",
                         "milestone",
+                        "phase",
+                        "progress_key",
+                        "version",
+                        "source",
                     )
                 }
                 for t in sorted(rows, key=lambda t: t["updated"], reverse=True)
@@ -283,6 +318,7 @@ def install(e, tool):
         agent: pf.Agent = "codex",
         category: pf.Category = "routine_implementation",
         name: pf.Name | None = None,
+        required_skills: list[pf.Name] | None = None,
     ) -> dict[str, object]:
         """List or validate skills. Resolve one trusted local SKILL.md on demand."""
         pid = registry.current(e)
@@ -291,7 +327,14 @@ def install(e, tool):
         catalog = context.skill_catalog(e, p)
         if action == "resolve":
             names = context.selected(
-                e, p, category, routing.rule_for(p, category).required_skills, agent
+                e,
+                p,
+                category,
+                [
+                    *routing.rule_for(p, category).required_skills,
+                    *(required_skills or []),
+                ],
+                agent,
             )
             if name:
                 require(
@@ -303,7 +346,16 @@ def install(e, tool):
                     e, p, "shared" if name in catalog["shared"] else agent, name
                 )
                 return {"name": name, "instructions": path.read_text()[:4096]}
-            return {"skills": list(names)}
+            return {
+                "skills": list(names),
+                "missing": sorted(
+                    (
+                        set(required_skills or [])
+                        | set(routing.rule_for(p, category).required_skills)
+                    )
+                    - names.keys()
+                ),
+            }
         return {"skills": catalog[agent] + catalog["shared"]}
 
     @tool
@@ -324,13 +376,19 @@ def install(e, tool):
         )
 
     @tool
-    def project_routing_explain(
+    async def project_routing_explain(
         category: pf.Category,
         complexity: Literal["small", "normal", "large"] = "normal",
         critical: bool = False,
         depends_on: list[str] | None = None,
+        required_skills: list[pf.Name] | None = None,
+        paths: list[str] | None = None,
+        kind: Literal["analyze", "research", "task"] = "analyze",
     ) -> dict[str, object]:
-        """Explain a route without launching a model or consuming quota."""
+        """Explain the profile route and separate Strata eligibility. Supply paths for a small read."""
+        from . import strata, supervision
+        from .engine import Job
+
         pid = registry.current(e)
         if not pid:
             return {"agent": "codex", "reason": "not_registered"}
@@ -346,6 +404,40 @@ def install(e, tool):
             complexity=complexity,
             critical=critical,
             dependencies=deps,
+            required_skills=required_skills or [],
         )
-        result["selected"] = list(result["selected"])
+        await strata.refresh(e)
+        state = supervision.local_state(e, pid, shared=True)
+        job = Job(
+            project=pid,
+            task="route",
+            criteria=["route"],
+            category=category,
+            kind=kind,
+            role="researcher",
+            risk="critical" if critical else "normal",
+            complexity=complexity,
+            paths=paths or [],
+            depends_on=deps,
+            required_skills=required_skills or [],
+        )
+        result["strata"] = {
+            "availability": state,
+            "auto": supervision.local_route(e, job, shared=True)
+            if paths
+            else "SCOPE_REQUIRED",
+        }
+        if result["strata"]["auto"] in {"TRIAL", "QUALIFIED"}:
+            result["profile_agent"] = result["agent"]
+            result["agent"] = "strata"
+            result["reason"] = "local_" + result["strata"]["auto"].lower()
+        result["skills_by_provider"] = {
+            k: list(context.selection(result, k)) for k in ("codex", "kimi")
+        }
+        result["missing_by_provider"] = {
+            k: sorted(set(result["required_skills"]) - set(names))
+            for k, names in result["skills_by_provider"].items()
+        }
+        result.pop("codex_selected")
+        result["selected"] = result["skills_by_provider"].get(result["agent"], [])
         return result

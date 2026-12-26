@@ -10,12 +10,14 @@ from .policy import clean, require
 from .store_types import settings_defaults
 
 PHASE = {
+    "WAITING_FOR_PROVIDER": "WAITING_FOR_PROVIDER",
     "QUEUED": "TASK_QUEUED",
     "RUNNING": "TASK_STARTED",
     "COMPLETED": "TASK_COMPLETED",
     "REVIEW_PENDING": "REVIEW_REQUESTED",
     "FAILED": "TASK_FAILED",
     "CANCELLED": "TASK_CANCELLED",
+    "PROPOSAL_ACCEPTED": "PROPOSAL_ACCEPTED",
     "APPROVED": "REVIEW_APPROVED",
     "REJECTED": "REVIEW_REJECTED",
     "CHANGES_REQUESTED": "CHANGES_REQUESTED",
@@ -28,8 +30,8 @@ def tag(value):
     return hashlib.sha256(str(value).encode()).hexdigest()[:12] if value else None
 
 
-def public(value):
-    return re.sub(r"/(?:home|Users)/[^/\s]+", "~", clean(value, 1024))
+def public(value, limit=1024):
+    return re.sub(r"/(?:home|Users)/[^/\s]+", "~", clean(value, limit))
 
 
 class Bus:
@@ -38,6 +40,11 @@ class Bus:
         CREATE TABLE IF NOT EXISTS events(event_id INTEGER PRIMARY KEY AUTOINCREMENT,timestamp REAL,source TEXT,agent_id TEXT,session_id TEXT,project_id TEXT,task_id TEXT,event_type TEXT,severity TEXT,sanitized_payload TEXT,correlation_id TEXT,schema_version INTEGER,dedupe TEXT UNIQUE);
         CREATE TABLE IF NOT EXISTS registry(id TEXT PRIMARY KEY,root TEXT UNIQUE,info TEXT,archived INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS cards(id TEXT PRIMARY KEY,project TEXT NOT NULL,body TEXT NOT NULL,version INTEGER NOT NULL,job_id TEXT UNIQUE);
+        CREATE TABLE IF NOT EXISTS memory_vectors(project TEXT,digest TEXT,vector BLOB,PRIMARY KEY(project,digest));
+        CREATE TABLE IF NOT EXISTS memory_scans(project TEXT PRIMARY KEY,revision TEXT,at REAL,stamp TEXT);
+        CREATE TABLE IF NOT EXISTS local_order(project TEXT PRIMARY KEY,signature TEXT NOT NULL,at REAL NOT NULL,result TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS order_decisions(id TEXT PRIMARY KEY,project TEXT NOT NULL,digest TEXT NOT NULL,card TEXT NOT NULL,kind TEXT NOT NULL,version INTEGER NOT NULL,previous TEXT,replacement TEXT,inverse TEXT UNIQUE,at REAL NOT NULL);
+        CREATE INDEX IF NOT EXISTS order_per_project ON order_decisions(project,at);
         CREATE TABLE IF NOT EXISTS quota_snapshots(provider TEXT PRIMARY KEY,body TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS profiles(project TEXT,version INTEGER,body TEXT NOT NULL,at REAL,actor TEXT,PRIMARY KEY(project,version));
         CREATE TABLE IF NOT EXISTS active_sessions(sid TEXT PRIMARY KEY,project TEXT NOT NULL);
@@ -115,6 +122,17 @@ class Bus:
         start = len(old["history"]) if old else 0
         for n, (stamp, state, note) in enumerate(t["history"][start:], start):
             key = t["task_id"] + ":" + str(n)
+            if state == "PROPOSAL_ACCEPTED":
+                self.emit(
+                    PHASE[state],
+                    t,
+                    source="control",
+                    agent="operator",
+                    at=stamp,
+                    key=key,
+                    payload={"status": state, "revision": t["result_revision"]},
+                )
+                continue
             self.emit(
                 PHASE[state],
                 t,
@@ -127,28 +145,23 @@ class Bus:
                 self.emit("AGENT_STARTED", t, key=key + ":start")
             if state in ("COMPLETED", "FAILED", "CANCELLED"):
                 self.emit("AGENT_IDLE", t, key=key + ":end")
-            if state == "FAILED":
+            # providers.begin emits FALLBACK_ACTIVATED only on an actual transfer.
+            if state == "FAILED" and (
+                t.get("reason") in ("quota", "policy_or_empty_result")
+                or str(t.get("reason")).startswith("snapshot_")
+            ):
                 self.emit(
-                    "FALLBACK_ACTIVATED",
+                    "QUOTA_EXCEEDED" if t["reason"] == "quota" else "POLICY_WARNING",
                     t,
-                    key=key + ":takeover",
-                    payload={"reason": t.get("reason")},
+                    key=key + ":warning",
+                    level="warning",
                 )
-                if t.get("reason") in ("quota", "policy_or_empty_result"):
-                    self.emit(
-                        "QUOTA_EXCEEDED"
-                        if t["reason"] == "quota"
-                        else "POLICY_WARNING",
-                        t,
-                        key=key + ":warning",
-                        level="warning",
-                    )
             if state == "APPROVED" and (
                 t["mode"] == "SAFE"
                 or t.get("approved_policy", {}).get("confirm")
                 or t.get("profile", {}).get("approval")
                 or self.cfg.require_user_approval
-                or self.cfg.allowed_projects[t["project"]].require_user_approval
+                or self.project(t["project"]).require_user_approval
             ):
                 self.emit("CONFIRMATION_REQUIRED", t, key=key + ":confirm")
 
@@ -178,7 +191,10 @@ class Bus:
         row = self.db.execute(
             "SELECT id FROM registry WHERE root=?", (str(root),)
         ).fetchone()
+        from . import cloud
+
         if row and (not project or row[0] == project):
+            cloud.bind(self, row[0])
             return row[0]
         pid = project or "watch-" + tag(root)
         require(
@@ -192,6 +208,13 @@ class Bus:
                 from .registry import migrate
 
                 migrate(self, row[0], project)
+                self.db.execute("DELETE FROM memory_vectors WHERE project=?", (row[0],))
+                self.db.execute("DELETE FROM memory_scans WHERE project=?", (row[0],))
+                self.db.execute("DELETE FROM local_order WHERE project=?", (row[0],))
+                self.db.execute(
+                    "UPDATE order_decisions SET project=? WHERE project=?",
+                    (project, row[0]),
+                )
                 self.db.execute(
                     "UPDATE registry SET id=? WHERE root=?", (project, str(root))
                 )
@@ -202,6 +225,7 @@ class Bus:
                 self.db.execute(
                     "UPDATE cards SET project=? WHERE project=?", (project, row[0])
                 )
+            cloud.bind(self, project)
             return project
         self.db.execute(
             "INSERT OR IGNORE INTO registry(id,root,info) VALUES(?,?,?)",
@@ -220,6 +244,7 @@ class Bus:
             ),
         )
         self.emit("PROJECT_REGISTERED", project=pid, key="project:" + pid)
+        cloud.bind(self, pid)
         return pid
 
     def archived(self, key):

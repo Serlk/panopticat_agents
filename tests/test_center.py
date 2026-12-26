@@ -169,7 +169,10 @@ async def test_reconcile_and_priority(e):
     e.save(t)
     other = Engine(e.cfg, e.cwd)
     await ipc.reconcile(other)
-    assert other.task(i)["status"] == "FAILED" and other.task(i)["owner"] == "codex"
+    assert (
+        other.task(i)["status"] == "WAITING_FOR_PROVIDER"
+        and other.task(i)["owner"] == "unassigned"
+    )
     with e.lock("orchestrator"):
         import pytest
 
@@ -227,3 +230,62 @@ def test_quota_projection():
     }
     assert windows(obj) == [{"window": "primary", "usedPercent": 21, "resetsAt": 1234}]
     assert not windows({})
+
+
+@run
+async def test_desktop_session_is_private(e):
+    import httpx
+    import pytest
+
+    from worker.center import ORIGIN, app_for
+
+    app = app_for(e)
+    sock = Path.home() / ".cache/codex-tmp" / ("native-" + str(os.getpid()) + ".sock")
+    e.daemon = True
+    with (
+        patch.object(ipc, "address", return_value=sock),
+        patch.object(Path, "cwd", return_value=Path("/")),
+    ):
+        async with await ipc.listen(e, sock, reload=False):
+            browser = httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url=ORIGIN,
+                headers={"Origin": ORIGIN},
+            )
+            native = httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url=ORIGIN,
+                headers={"Origin": ORIGIN},
+            )
+            async with browser, native:
+                assert (await browser.post("/api/session", json={})).json()[
+                    "role"
+                ] == "pending"
+                assert (
+                    await browser.post("/api/desktop_session", json={})
+                ).status_code == 404
+                with pytest.raises(ValueError):
+                    await ipc.call("desktop_session", {"role": "control"})
+                cookie = (await ipc.call("desktop_session", {}))["cookie"]
+                assert (await ipc.call("desktop_session", {}))["cookie"] == cookie
+                assert cookie not in str(await ipc.call("desktop_health", {}))
+                native.cookies.set("pc_session", cookie)
+                session = (await native.post("/api/session", json={})).json()
+                assert session["role"] == "control"
+                assert (
+                    await native.post(
+                        "/api/control", json={"action": "paused", "value": True}
+                    )
+                ).status_code == 403
+                assert (await browser.get("/api/monitor")).status_code == 401
+                assert (await native.get("/api/monitor")).status_code == 200
+                assert (
+                    await native.post(
+                        "/api/control",
+                        json={"action": "logout"},
+                        headers={"x-csrf": session["csrf"]},
+                    )
+                ).status_code == 200
+                assert (await native.get("/api/monitor")).status_code == 401
+                assert (await ipc.call("desktop_session", {}))["cookie"] != cookie
+                assert cookie not in json.dumps(e.events())

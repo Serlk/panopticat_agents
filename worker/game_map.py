@@ -16,8 +16,8 @@ from .events import public
 from .game_assets import ASSETS, IMAGES, LIMITS, decode, glb, png
 from .policy import SENSITIVE_PATTERN, require
 
-PID = "locomote"
-MAP = "docs/engine/locomote.json"
+PID = "vehicledemo"
+MAP = "docs/engine/vehicledemo.json"
 DOCS = {
     "architecture": "docs/ENGINE_MAP.md",
     "gameplay": "docs/GDD.md",
@@ -25,7 +25,7 @@ DOCS = {
     "physics": "docs/engine/PHYSICS.md",
     "assets": "docs/ASSET_PIPELINE.md",
     "benchmarks": "docs/PERFORMANCE.md",
-    "debt": "docs/LEC_MIGRATION.md",
+    "debt": "docs/ENGINE_MIGRATION.md",
     "bugs": "docs/KNOWN_ISSUES.md",
     "milestones": "docs/ROADMAP.md",
 }
@@ -137,7 +137,7 @@ def parse(raw):
         )
         for key, row in entries.items():
             if group == "skills":
-                require(key.startswith("locomote-"), "skill scope")
+                require(key.startswith("vehicledemo-"), "skill scope")
                 paths = row
             else:
                 deps = row["depends_on"]

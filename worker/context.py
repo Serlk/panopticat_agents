@@ -91,13 +91,47 @@ def selected(e, p, category, extra=(), agent="kimi"):
     return selected
 
 
-def skill_files(e, p, hashes):
+def selection(profile, agent):
+    # Old jobs only froze the Kimi set. Never infer a Codex grant from it.
+    if agent == "kimi":
+        return profile.get("selected", {})
+    if agent == "codex":
+        return profile.get("codex_selected", {})
+    return {}
+
+
+def matches_selection(e, p, profile, agent):
+    """Only this provider's frozen selection is relevant to admission."""
+    expected = selection(profile, agent)
+    if not set(profile.get("required_skills", ())) <= expected.keys():
+        return False
+    if not expected:
+        return True
+    current = selected(
+        e, p, profile["category"], profile.get("required_skills", ()), agent
+    )
+    return all(current.get(k) == digest for k, digest in expected.items())
+
+
+def skill_files(e, p, hashes, agent="kimi"):
     result = {}
     for name, digest in hashes.items():
-        f = catalog_path(e, p, "shared" if name in p.skills.shared else "kimi", name)
+        require(agent in ("codex", "kimi"), "unsupported skill provider")
+        f = catalog_path(e, p, "shared" if name in p.skills.shared else agent, name)
         require(hashlib.sha256(f.read_bytes()).hexdigest() == digest, "skill changed")
         result[name] = f
     return result
+
+
+def verified_text(e, p, hashes, agent):
+    """Return only the exact bytes that passed the frozen digest check."""
+    files = skill_files(e, p, hashes, agent)
+    bodies = {}
+    for name, file in files.items():
+        raw = file.read_bytes()
+        require(hashlib.sha256(raw).hexdigest() == hashes[name], "skill changed")
+        bodies[name] = raw.decode()
+    return bodies
 
 
 def tools(names):
@@ -107,10 +141,12 @@ def tools(names):
 
 def inventory(e, pid):
     project = e.project(pid)
-    root = project.root
-    revision = trees.head(root)
+    from . import cloud, git_safe
+
+    git = git_safe.Git(cloud.layout(project))
+    revision = git.git("rev-parse", "--verify", "HEAD^{commit}").decode().strip()
     entries = {}
-    for line in trees.git(root, "ls-tree", "-rlz", revision).split(b"\0"):
+    for line in git.git("ls-tree", "-rlz", revision).split(b"\0"):
         if not line:
             continue
         meta, raw = line.split(b"\t", 1)
@@ -125,19 +161,19 @@ def inventory(e, pid):
         if len(entries) >= 10000:
             break
         entries[name] = (oid, int(size))
-    return root, revision, entries
+    return git, revision, entries
 
 
-def content(root, entry):
+def content(git, entry):
     oid, size = entry
     require(size <= 131072, "document too large")
-    body = trees.git(root, "cat-file", "blob", oid)
+    body = git.git("cat-file", "blob", oid)
     require(len(body) == size and not SENSITIVE_PATTERN.search(body), "unsafe document")
     return body.decode()
 
 
 def knowledge(e, p, query="", validate=False):
-    root, revision, entries = inventory(e, p.project_id)
+    git, revision, entries = inventory(e, p.project_id)
     docs = list(
         dict.fromkeys(
             [
@@ -157,7 +193,7 @@ def knowledge(e, p, query="", validate=False):
         if k not in entries:
             continue
         try:
-            text = content(root, entries[k])
+            text = content(git, entries[k])
             if not text.strip():
                 invalid.append(k)
             if query:
@@ -188,7 +224,7 @@ def knowledge(e, p, query="", validate=False):
 
 
 def generate(e, pid):
-    root, revision, entries = inventory(e, pid)
+    git, revision, entries = inventory(e, pid)
 
     def has(suffix):
         return any(k.endswith(suffix) for k in entries)
@@ -248,7 +284,7 @@ def generate(e, pid):
     assumptions = []
     if ".panopticat.toml" in entries:
         try:
-            proposed = tomllib.loads(content(root, entries[".panopticat.toml"]))
+            proposed = tomllib.loads(content(git, entries[".panopticat.toml"]))
             hint = proposed.get("project_type")
             if hint in pf.templates():
                 assumptions.append("Untrusted manifest type hint: " + hint)

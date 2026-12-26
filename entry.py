@@ -27,6 +27,11 @@ elif sys.argv[1:2] == ["pair"]:
         )
     )
     print("Paired")
+elif sys.argv[1:2] == ["agent"]:
+    del sys.argv[1]
+    from worker.command import main
+
+    main()
 elif sys.argv[1:2] == ["admin"]:
     del sys.argv[1]
     from worker.admin import main

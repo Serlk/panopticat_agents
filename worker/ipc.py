@@ -112,9 +112,61 @@ async def listen(e, addr, reload=True):
                 cfg = load()
                 require(cfg.state == e.root, "restart for changed root")
                 e.cfg = cfg
-            if method == "observe":
-                record(e, cwd, args)
-                result = {}
+            if method == "desktop_session":
+                require(not args and data["cwd"] == "/", "invalid desktop request")
+                result = e.desktop_session()
+            elif method == "desktop_health":
+                result = {
+                    "version": 1,
+                    "generation": e.desktop_generation()
+                    if hasattr(e, "desktop_generation")
+                    else None,
+                    "alerts": e.db.execute(
+                        "SELECT COALESCE(MAX(event_id),0) FROM events WHERE event_type IN ('TASK_COMPLETED','REVIEW_REQUESTED','QUOTA_EXCEEDED','FALLBACK_ACTIVATED','TASK_FAILED','MERGE_CONFLICT_DETECTED','PROJECT_BLOCKED','REVIEW_INVALIDATED','CONFIRMATION_REQUIRED','POLICY_WARNING','WAITING_FOR_PROVIDER')"
+                    ).fetchone()[0],
+                    "active": sum(
+                        t["status"] in ("RUNNING", "APPLYING") for t in e.all()
+                    ),
+                    "queued": sum(t["status"] == "QUEUED" for t in e.all()),
+                }
+            elif method == "agent":
+                from . import provider_api, providers
+
+                require(
+                    Path(f"/proc/{struct.unpack('3i', peer)[0]}/cwd").resolve() == cwd,
+                    "different client working directory",
+                )
+                project = current(e)
+                if args.get("action") == "providers":
+                    result = provider_api.snapshot(e, project, False)
+                else:
+                    require(project, "unknown project")
+                    from . import cloud
+
+                    if cloud.policy(e, project):
+                        e.project(project)
+                    else:
+                        e.read_project(project)
+                    if args.get("action") == "submit":
+                        require(not e.archived(project), "archived project")
+                    if args.get("action") == "list":
+                        result = provider_api.snapshot(e, project)["jobs"]
+                    elif args.get("action") == "checkpoint":
+                        result = providers.checkpoint(e.task(args["task_id"]))
+                    else:
+                        require(
+                            args.get("action")
+                            in ("submit", "cancel", "feedback", "accept_plan", "test"),
+                            "not permitted",
+                        )
+                        result = await provider_api.perform(
+                            e,
+                            provider_api.Action.model_validate(
+                                args | {"project": project}
+                            ),
+                        )
+            elif method == "observe":
+                result = record(e, cwd, args) or {}
             elif method == "pair":
                 result = e.pair(args)
             else:
@@ -159,6 +211,21 @@ async def listen(e, addr, reload=True):
             from mcp.server.fastmcp.exceptions import ToolError
 
             error = "request refused"
+            if type(exc) is ValueError and str(exc) in {
+                "archived project",
+                "Strata project grant required",
+                "Strata read-only access required",
+                "wrong project context",
+                "request id conflict",
+                "project not registered",
+                "unknown project",
+                "Strata disabled",
+                "replaced Strata root",
+                "unknown repository",
+                "missing tool",
+                "unsupported Strata skills",
+            }:
+                error = str(exc)
             if isinstance(exc, ToolError):
                 reason = str(exc).split(": ", 1)[-1]
                 if re.fullmatch(r"[a-zA-Z _.,-]{1,120}", reason):

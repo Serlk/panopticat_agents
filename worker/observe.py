@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from . import registry as projects
-from .board import observe
+from .board import observe, report_hint
 from .discovery import visible
 from .events import tag
 from .policy import require
@@ -50,11 +50,13 @@ TOOLS = {
 def record(e, cwd, args):
     event = args["kind"]
     require(event in KINDS, "unknown event")
+    registered = False
     root = projects.boundary(e, cwd)
     if root:
         known = e.db.execute(
             "SELECT id FROM registry WHERE root=?", (str(root),)
         ).fetchone()
+        registered = bool(known)
         home = Path.home()
         if not known and root.is_relative_to(home) and not visible(root, home):
             return
@@ -119,3 +121,6 @@ def record(e, cwd, args):
             payload=payload,
             key=key,
         )
+
+    if registered and event == "UserPromptSubmit" and card and not args.get("agent"):
+        return report_hint(e, pid, card)

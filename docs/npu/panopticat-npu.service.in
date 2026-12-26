@@ -1,0 +1,50 @@
+[Unit]
+Description=Panopticat offline NPU analysis
+Requires=panopticat-npu.socket
+After=panopticat-npu.socket
+
+[Service]
+Type=exec
+User=@UID@
+Group=@GID@
+ExecStart=/usr/bin/python3 -I -B /opt/panopticat-npu/service.py
+WorkingDirectory=/tmp
+Environment=HOME=/tmp
+Environment=FLM_MODEL_PATH=/opt/panopticat-npu/models
+Environment=XILINX_XRT=/opt/panopticat-npu/usr
+Environment=LD_LIBRARY_PATH=/opt/panopticat-npu/usr/lib
+Environment=OMP_NUM_THREADS=1
+Environment=OPENBLAS_NUM_THREADS=1
+UMask=0077
+MemoryAccounting=yes
+MemoryHigh=1610612736
+MemoryMax=1800000000
+MemorySwapMax=0
+LimitMEMLOCK=1600M
+LimitCORE=0
+TasksMax=128
+CPUQuota=150%
+Nice=10
+TimeoutStopSec=5
+RuntimeMaxSec=180
+KillMode=control-group
+OOMPolicy=kill
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+DevicePolicy=closed
+DeviceAllow=/dev/accel/accel0 rw
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectHome=tmpfs
+ProtectSystem=strict
+TemporaryFileSystem=/opt
+BindReadOnlyPaths=@HOME@/.local/share/panopticat-npu:/opt/panopticat-npu
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+ProtectHostname=yes
+LockPersonality=yes
+ProtectProc=invisible
