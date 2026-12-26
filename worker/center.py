@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
-from . import board, discovery, limits, profile_api, profiles, trees
+from . import board, discovery, game_api, limits, profile_api, profiles, trees, usage
 from .admin import identity
 from .engine import Job, compact
 from .events import public, tag
@@ -381,8 +381,16 @@ def app_for(e, frontend=None, live=False):
             "SELECT at FROM heartbeat ORDER BY at DESC LIMIT 1"
         ).fetchone()
         readings = limits.snapshots(e)
+        listing = profile_api.list_projects(e, cached[1])
+        for item in listing:
+            if item["id"] == "locomote":
+                state = game_api.flag(e)
+                if state:
+                    item["locomote"] = state == "ok"
+                    item["map_status"] = state
         return {
-            "projects": profile_api.list_projects(e, cached[1]),
+            "projects": listing,
+            "codex_usage": usage.codex_usage(e),
             "codex_limits": readings.get("codex", {"at": 0, "windows": []}),
             "kimi_snapshot": readings.get("kimi", {"at": 0, "windows": []}),
             "tasks": board.project_tasks(
@@ -413,6 +421,8 @@ def app_for(e, frontend=None, live=False):
             cfg = load()
             require(cfg.state == e.root, "state changed")
             e.cfg = cfg
+
+    game_api.mount(app, e, auth, current_config)
 
     @app.get("/api/profiles/{pid}")
     async def get_profile(pid: str, r: Request, version: int | None = None):

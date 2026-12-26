@@ -84,7 +84,7 @@ def record(e, cwd, args):
         if tool in {"update_plan", "todo_list"}:
             kind = "PLAN_UPDATED"
     for k in ("input_tokens", "output_tokens", "cached_input_tokens", "exit_code"):
-        if type(args.get(k)) is int:
+        if type(args.get(k)) is int and (k == "exit_code" or 0 <= args[k] <= 10**12):
             payload[k] = args[k]
     turn = args.get("turn")
     if event in (
@@ -96,7 +96,14 @@ def record(e, cwd, args):
         "turn.failed",
     ):
         turn = turn or args.get("id")
-    key = tag([event, sid, turn, args.get("id"), pid]) if args.get("id") else None
+    if (
+        turn
+        and sid
+        and kind in ("TURN_STARTED", "TURN_COMPLETED", "INTERRUPTED", "TASK_FAILED")
+    ):
+        key = tag([kind, sid, turn, pid])
+    else:
+        key = tag([event, sid, turn, args.get("id"), pid]) if args.get("id") else None
     if key and e.db.execute("SELECT 1 FROM events WHERE dedupe=?", (key,)).fetchone():
         return
     with e.transaction():

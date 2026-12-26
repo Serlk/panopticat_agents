@@ -29,7 +29,18 @@ async def main():
             e.cwd,
             {"kind": "UserPromptSubmit", "session": "fixture", "turn": "sample"},
         )
-        record(e, e.cwd, {"kind": "Stop", "session": "fixture", "turn": "sample"})
+        record(
+            e,
+            e.cwd,
+            {
+                "kind": "Stop",
+                "session": "fixture",
+                "turn": "sample",
+                "input_tokens": 1240,
+                "cached_input_tokens": 200,
+                "output_tokens": 37,
+            },
+        )
         app = center.app_for(e, ui / "dist")
         server = uvicorn.Server(
             uvicorn.Config(

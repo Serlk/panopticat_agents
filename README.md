@@ -41,3 +41,5 @@
 ## Project Profiles
 
 Начните с [подключения проекта](docs/PROJECT_PROFILES.md) и [схемы TOML](docs/PROFILE_SCHEMA.md). Просмотр профиля и выбор шаблона не меняют разрешения Kimi. [Безопасность, миграция и откат](docs/PROFILE_SECURITY.md).
+
+[LOCOMOTE](docs/LOCOMOTE.md) — локальная регистрация WATCH, 12 представлений, проверка снимка и контракт наблюдения.
