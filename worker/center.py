@@ -594,6 +594,9 @@ def app_for(e, frontend=None, live=False):
 
     file_view.mount(app, e, auth, current_config)
     memory.mount(app, e, auth, current_config)
+    from . import vector_map
+
+    vector_map.mount(app, e, auth, current_config)
 
     ready_limit = asyncio.Semaphore(2)
 
