@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import uvicorn
+
 from worker import board, center, local_order, strata_access, strata_mode, trees
 
 from .test_system import fixture
@@ -36,7 +37,10 @@ async def main():
             "-qm",
             "centers fixture",
         )
-        app_py.write_text(app_py.read_text() + "# local observation\n")
+        app_py.write_text(
+            app_py.read_text()
+            + '# local observation\nprofiles = {\n"cedar_turbo":{"name":"Кедр",\n"wheel_watts":130000.,"peak_nm":245.}}\n'
+        )
         local = Path(tmp) / "local-grant"
         local.mkdir()
         trees.git(local, "init", "-b", "main")

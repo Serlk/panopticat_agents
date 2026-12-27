@@ -58,6 +58,7 @@ class StrataOptions(Strict):
 
 class Settings(Strict):
     registered_cloud_providers: list[Literal["kimi", "codex"]] = []
+    agent_rag: bool = True
     local_order: bool = False
     local_order_codex_fallback: bool = False
     _titles_only: bool = False

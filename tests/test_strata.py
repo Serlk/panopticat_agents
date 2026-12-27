@@ -1,7 +1,7 @@
 import asyncio
 import json
 import time
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -391,3 +391,90 @@ def test_snapshot_hints_are_not_grants(tmp_path):
     linked.mkdir()
     (linked / ".git").write_text("gitdir: ../.git/worktrees/linked\n")
     assert not center.snapshot_issue(linked, "UNKNOWN")
+
+
+@run
+async def test_last_turn_is_reserved_for_report(e):
+    c = AsyncMock()
+    execute = AsyncMock(return_value={"code": 0, "output": "fixture"})
+    c.request.side_effect = [answer(tool()), answer()]
+    _, report, _ = await strata.dialogue(c, "read", execute, lambda: None, 2)
+    assert report["summary"] == "inspected"
+    assert c.request.await_count == 2
+    body = c.request.await_args.args[1]
+    assert "tools" not in body and body["response_format"] == strata.SCHEMA
+    assert body["messages"][-2]["content"] == "fixture"
+    incomplete = answer()
+    incomplete["choices"][0]["message"]["content"] = '{"summary":"INCOMPLETE no input"}'
+    for result in (answer(tool()), incomplete):
+        c.request.side_effect = [result]
+        with pytest.raises(Failure, match="incomplete"):
+            await strata.dialogue(c, "read", execute, lambda: None, 1)
+    execute.assert_awaited_once()
+
+
+@run
+async def test_resume_incomplete_preserves_lease_and_scope(e):
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    from worker.server import build
+
+    e.register(e.cwd, "demo")
+    e.cfg.allowed_projects["demo"].providers = ["codex", "kimi"]
+    a = grant(e)
+    a.client = AsyncMock()
+    a.client.inspect.return_value = {"state": "idle", "queued": 0}
+    a.client.request.side_effect = Failure("incomplete")
+    m = build(e)
+    i = (
+        await m.call_tool(
+            "project_delegate",
+            {
+                "task": "inspect",
+                "criteria": ["sum"],
+                "kind": "analyze",
+                "provider": "strata",
+                "paths": ["app.py"],
+            },
+        )
+    )[1]["task_id"]
+    await e.live[i]
+    await asyncio.sleep(0)
+    old = e.task(i)
+    assert old["status"] == "WAITING_FOR_PROVIDER" and old["reason"] == "incomplete"
+    req = {"task_id": i, "followup": "report briefly"}
+    with (
+        patch.object(e.providers, "stopped", return_value=False),
+        pytest.raises(ToolError),
+    ):
+        await m.call_tool("kimi_resume", req)
+    assert e.task(i)["status"] == "WAITING_FOR_PROVIDER"
+    a.client.request.side_effect = None
+    a.client.request.return_value = answer()
+    with patch.object(e, "start"):
+        result = (await m.call_tool("kimi_resume", req))[1]
+    queued = e.task(i)
+    assert queued["read_retry"] == "pending"
+    e.providers.waiting(queued, "node_busy")
+    assert e.providers.choose(e.task(i))[0] == "strata"
+    e.providers.tick()
+    assert result["task_id"] == i
+    if i in e.live:
+        await e.live[i]
+    t = e.task(i)
+    assert len(e.all()) == 1 and t["status"] == "COMPLETED" and t["owner"] == "strata"
+    assert len(t["attempts"]) == 2 and t["attempts"][0] == old["attempts"][0]
+    assert t["local_only"] and not t.get("approval")
+    assert all(
+        t[x] == old[x]
+        for x in (
+            "paths",
+            "project",
+            "task",
+            "criteria",
+            "base_revision",
+            "result_revision",
+            "read_pin",
+            "scope_policy",
+        )
+    )

@@ -5,23 +5,36 @@ import base64
 import hashlib
 import json
 import math
+import os
 import re
 import sqlite3
 import struct
 import time
+from itertools import islice
 from pathlib import PurePosixPath
 from typing import Literal
 
 from fastapi import HTTPException, Request
-from pydantic import Field
+from pydantic import Field, StrictBool
 
-from . import context, file_view, git_safe, local_order, profiles, registry
+from . import (
+    catalogs,
+    context,
+    file_view,
+    git_safe,
+    local_order,
+    profiles,
+    registry,
+    retrieval,
+)
+from . import memory_sources as sources
 from .events import public
 from .local_encoder import LIMIT, REVISION
+from .memory_terms import DESCRIPTIONS, passages, terms
 from .policy import SENSITIVE_PATTERN, Strict, require
 
 Kind = Literal["search", "context", "related", "decisions", "similar_issues", "skills"]
-VERSION = "memory-v1:256:" + REVISION
+VERSION = "memory-v3:256:" + REVISION
 DOCS = {".md", ".rst", ".txt"}
 CODE = {
     ".py",
@@ -53,6 +66,9 @@ class Search(Strict):
     query: str = Field(min_length=1, max_length=240)
     action: Kind = "search"
     semantic: bool = True
+    working: bool = False
+    generate: StrictBool = False
+    auto_answer: StrictBool = False
     agent: Literal["codex", "kimi"] = "codex"
     limit: int = Field(default=8, ge=1, le=20)
 
@@ -74,21 +90,72 @@ def item(kind, text, **kwargs):
     return {"kind": kind, "text": " ".join(text.split())[:220], **kwargs}
 
 
-def describe(name, blob, rev, query=""):
+def describe(name, blob, rev, query="", *, excerpts=True):
     preview = file_view.text_preview(blob, rev)
     if preview["status"] != "TEXT":
         return []
     path = PurePosixPath(name)
+    structured = path.suffix.lower() in sources.FORMATS
+    obj = None
+    if structured:
+        if not excerpts:
+            return []
+        document = sources.parse_document(path.suffix.lower(), preview["content"])
+        if document is None:
+            return []
+        obj, fields = document
+    lines = preview["content"].splitlines()
+    decision = bool(re.search("decision|/adr/|^adr/|решени", name, re.IGNORECASE))
+    kind = (
+        ("decision" if decision else "doc") if path.suffix.lower() in DOCS else "code"
+    )
+    selected = []
+    if query and excerpts:
+        parsed = terms(query)
+        if parsed.inventory:
+            selected.extend(retrieval.inventory(name, lines, parsed, obj))
+        elif path.suffix.lower() == ".md":
+            selected.extend(sources.table(name, lines, query))
+        for _, line, snippet, fact in passages(lines, query, parsed):
+            if safe(snippet):
+                row = item(kind, snippet, path=name, line=line)
+                row.update(fact)
+                selected.append(row)
+    # MCP remains limited to its existing projection of symbols and headings.
+    if excerpts:
+        windows = chunks(lines, kind, name)
+        if structured and fields:
+            # Give separately labelled records their own stable origin, even
+            # when the file is short enough to fit in a single text window.
+            for n, line in enumerate(lines, 1):
+                if len(windows) >= 32:
+                    break
+                record = " ".join(line.split())
+                if (
+                    any(k in record for k in fields)
+                    and safe(record)
+                    and len(record) <= 220
+                ):
+                    windows.append(item(kind, record, path=name, line=n, end_line=n))
+        seen = {(r["line"], r["text"]) for r in selected}
+        documents = selected + [
+            row for row in windows if (row["line"], row["text"]) not in seen
+        ]
+        if path.suffix.lower() == ".md":
+            retrieval.sections(documents, lines)
+        if structured and query:
+            sources.bind(documents, fields)
+        return documents
     if path.suffix.lower() not in DOCS:
         symbols = []
-        for i, line in enumerate(preview["content"].splitlines(), 1):
+        for i, line in enumerate(lines, 1):
             m = SYMBOL.match(line.strip())
             if m:
                 symbols.append((i, m[1][:64]))
         if query:
             symbols.sort(key=lambda pair: query.casefold() not in pair[1].casefold())
         symbols = symbols[:12]
-        return [
+        return selected + [
             item(
                 "code",
                 path.name + " " + " ".join(s[1] for s in symbols[n : n + 4]),
@@ -98,11 +165,12 @@ def describe(name, blob, rev, query=""):
             for n in range(0, max(1, len(symbols)), 4)
         ]
     results = []
-    decision = bool(re.search("decision|/adr/|^adr/|решени", name, re.IGNORECASE))
-    for i, line in enumerate(preview["content"].splitlines(), 1):
+    seen = {r["line"] for r in selected}
+    for i, line in enumerate(lines, 1):
         content = line.strip(" #\t")
         if (
-            len(content) < 4
+            i in seen
+            or len(content) < 4
             or line.lstrip().startswith(("```", "<", "|", "!["))
             or not safe(content[:220])
         ):
@@ -114,7 +182,64 @@ def describe(name, blob, rev, query=""):
             break
     if query:
         results.sort(key=lambda row: query.casefold() not in row["text"].casefold())
-    return results[:10]
+    return (selected + results)[:10]
+
+
+def chunks(lines, kind, name):
+    """Stable line-aware windows, independent of the question or its language."""
+    samples = []
+    start = end = 0
+    buf = ""
+
+    def flush():
+        if buf and len(buf) >= 3 and safe(buf):
+            samples.append(item(kind, buf, path=name, line=start, end_line=end))
+
+    for number, line in enumerate(lines, 1):
+        content = " ".join(line.split())
+        if not content or content.startswith(("<", "![", "```")):
+            continue
+        boundary = content.startswith("#") if kind != "code" else SYMBOL.match(content)
+        if buf and (
+            boundary or len(buf) + len(content) + 1 > 220 or number - start >= 10
+        ):
+            flush()
+            buf = ""
+        # Split long lines without dropping their tail. The exact-match overlay
+        # can still select any position, including a seam between two windows.
+        while len(content) > 220:
+            cut = content.rfind(" ", 100, 221)
+            cut = 220 if cut < 0 else cut
+            start = end = number
+            buf = content[:cut]
+            flush()
+            buf = ""
+            content = content[cut:].lstrip()
+        if not buf:
+            start = number
+        end = number
+        buf = (buf + " " + content).strip()
+    flush()
+    if len(samples) <= 12:
+        return samples
+    selected = [samples[round(i * (len(samples) - 1) / 11)] for i in range(12)]
+    selected[0]["_sampled"] = True
+    return selected
+
+
+def balanced(rows, limit):
+    """Do not let the first long file evict other files."""
+    counts = {}
+
+    def depth(row):
+        path = row.get("path")
+        if not path:
+            return 0
+        n = counts.get(path, 0)
+        counts[path] = n + 1
+        return n
+
+    return sorted(rows, key=depth)[:limit] if len(rows) > limit else rows
 
 
 def head(git):
@@ -123,32 +248,138 @@ def head(git):
     return rev
 
 
-def repository(git, exclude, game, knowledge, query=""):
+def working_file(root, name, budget):
+    # The name originates in filtered HEAD, never in the request. Pin each
+    # component and refuse hard links, non-regular files and oversized reads.
+    with os.fdopen(git_safe.open_path(root / name), "rb") as f:
+        info = os.fstat(f.fileno())
+        require(
+            info.st_uid == os.getuid()
+            and info.st_nlink == 1
+            and 0 < info.st_size <= min(budget, file_view.PREVIEW),
+            "unsafe working file",
+        )
+        data = f.read(info.st_size)
+        require(
+            len(data) == info.st_size
+            and os.fstat(f.fileno()).st_ctime_ns == info.st_ctime_ns,
+            "file changed",
+        )
+        return data
+
+
+def working_docs(git, candidates, rev, query):
+    rows, fingerprints = [], {}
+    left = 4 * 1024**2
+    for name, _, _ in candidates[:256]:
+        try:
+            data = working_file(git.repo.root, name, left)
+        except (OSError, ValueError):
+            continue
+        left -= len(data)
+        fingerprints[name] = hashlib.sha256(data).hexdigest()
+        entries = describe(name, data, rev, query)
+        if entries:
+            lines = data.decode().splitlines()
+            for row in entries:
+                number = row["line"]
+                row["excerpt"] = "\n".join(
+                    f"{i}  {v[:320]}"
+                    for i, v in enumerate(
+                        lines[max(0, number - 2) : number + 2], max(1, number - 1)
+                    )
+                    if safe(" ".join(v.split())[:320])
+                )
+            rows.extend(entries)
+    return rows, fingerprints
+
+
+def tracked(git):
+    names = set()
+    for rec in git.git("ls-files", "--stage", "-z").split(b"\0"):
+        meta, sep, path = rec.partition(b"\t")
+        if sep and meta.startswith((b"100644 ", b"100755 ")) and meta.endswith(b" 0"):
+            names.add(path)
+    return names
+
+
+def check_working(git, files):
+    root = git.repo.root
+    present = tracked(git)
+    require(all(name.encode() in present for name in files), "stale working index")
+    for name, digest in files.items():
+        data = working_file(root, name, file_view.PREVIEW)
+        require(hashlib.sha256(data).hexdigest() == digest, "stale working file")
+
+
+def repository(
+    git, exclude, game, knowledge, query="", working=False, client=False, priority=()
+):
     rev = head(git)
     candidates = []
+    types = CODE | DOCS if client else CODE | DOCS | sources.FORMATS
     for name, oid, size in file_view.entries(git, exclude, game, rev):
         p = PurePosixPath(name)
         if (
             len(name) > 220
             or not safe(name)
-            or not 0 < size <= file_view.PREVIEW
+            or (not working and not 0 < size <= file_view.PREVIEW)
             or any(
                 x.startswith(".") or x in ("node_modules", "target", "dist", "vendor")
                 for x in p.parts
             )
-            or p.suffix.lower() not in CODE | DOCS
+            or p.suffix.lower() not in types
+            or (
+                p.suffix.lower() in sources.FORMATS
+                and (
+                    sources.PRIVATE.search(name)
+                    or p.name.lower()
+                    in {
+                        "package-lock.json",
+                        "composer.lock",
+                        "settings.json",
+                        "auth.json",
+                    }
+                )
+            )
         ):
             continue
         require(git_safe.HASH.fullmatch(oid), "invalid blob")
         candidates.append((name, oid, size))
+    changed = set()
+    parsed = terms(query)
+    if working:
+        present = tracked(git)
+        candidates = [x for x in candidates if x[0].encode() in present]
+        patterns = ["*" + ext for ext in sorted(types)]
+        changed = set(git.git("ls-files", "-m", "-z", "--", *patterns).split(b"\0"))
+        changed.update(
+            git.git(
+                "diff-index", "--cached", "--name-only", "-z", rev, "--", *patterns
+            ).split(b"\0")
+        )
     candidates.sort(
         key=lambda x: (
             bool(query) and query.casefold() not in x[0].casefold(),
+            -parsed.coverage(x[0]),
+            x[0].encode() not in changed,
+            not (
+                (parsed.metric or parsed.question)
+                and re.search(
+                    "power|engine|motor|profiles?|specs?|config|settings",
+                    x[0],
+                    re.IGNORECASE,
+                )
+            ),
+            x[0] not in priority,
             x[0] not in knowledge,
-            PurePosixPath(x[0]).suffix.lower() not in DOCS,
+            PurePosixPath(x[0]).suffix.lower() not in DOCS | sources.FORMATS,
             x[0],
         )
     )
+    if working:
+        rows, files = working_docs(git, candidates, rev, query)
+        return rev, rows, len(files) < len(candidates), files
     batch = []
     size = 0
     for entry in candidates:
@@ -170,7 +401,9 @@ def repository(git, exclude, game, knowledge, query=""):
             require(raw.startswith(header, pos), "invalid batch")
             pos += len(header)
             require(raw[pos + n : pos + n + 1] == b"\n", "invalid blob")
-            rows.extend(describe(name, raw[pos : pos + n], rev, query))
+            rows.extend(
+                describe(name, raw[pos : pos + n], rev, query, excerpts=not client)
+            )
             pos += n + 1
         require(pos == len(raw), "invalid batch")
     # Only commit subjects, no identities, trailers or patches.
@@ -179,7 +412,7 @@ def repository(git, exclude, game, knowledge, query=""):
         commit, _, subject = line.partition("\0")
         if git_safe.HASH.fullmatch(commit) and safe(subject):
             rows.append(item("commit", subject, commit=commit))
-    return rev, rows, len(batch) < len(candidates)
+    return rev, rows, len(batch) < len(candidates), {}
 
 
 def scope(e, pid, client):
@@ -276,12 +509,43 @@ def observations(e, pid, p, client):
 
 
 def text_for(row):
-    return " ".join((row.get("path", "") + " " + row["text"]).split())[:320]
+    return " ".join(
+        (
+            row.get("path", "")[-72:]
+            + " "
+            + row.get("section", "")[:64]
+            + " "
+            + row["text"]
+        ).split()
+    )[:320]
+
+
+def relevance(row, query, parsed):
+    text = text_for(row)
+    return (
+        20
+        * (
+            query.casefold()
+            in {
+                row.get("path", "").casefold(),
+                row.get("path", "").rsplit("/", 1)[-1].casefold(),
+            }
+        )
+        + 24 * bool(row.get("table_row") or row.get("listing"))
+        + 4 * bool(row.get("linked"))
+        + 10 * ("power" in row or "quantity" in row)
+        + 1.5 * ("_facets" in row)
+        + 3 * (query.casefold() in text.casefold())
+        + parsed.coverage(text) / max(1, len(parsed.groups))
+    )
 
 
 def lexical(query, rows):
+    parsed = terms(query)
     # FTS is ephemeral and scoped to this request, including the tokenizer.
-    tokens = list(dict.fromkeys(re.findall(r"\w+", query.casefold())))[:12]
+    tokens = [word for group in parsed.groups for word in group] or list(
+        dict.fromkeys(re.findall(r"\w+", query.casefold()))
+    )[:12]
     hits = {}
     if tokens:
         db = sqlite3.connect(":memory:")
@@ -305,8 +569,9 @@ def lexical(query, rows):
         finally:
             db.close()
     for i, row in enumerate(rows):
-        if query.casefold() in text_for(row).casefold():
-            hits[i] = 2 + hits.get(i, 0)
+        bonus = relevance(row, query, parsed)
+        if bonus:
+            hits[i] = bonus + hits.get(i, 0)
     return hits
 
 
@@ -348,32 +613,244 @@ def allowed(row, req):
     }.get(req.action, {row["kind"]})
 
 
-async def search(e, pid, req, *, client=False, background=False):
+async def bounded_read(func, *args):
+    # Cancelling to_thread does not stop the thread. Keep the project's slot
+    # until the bounded Git or file operation has actually stopped.
+    task = asyncio.create_task(asyncio.to_thread(func, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+
+
+async def search(
+    e, pid, req, *, client=False, background=False, launcher=False, auto=False
+):
     query = req.query.strip()
     require(safe(query) and (not client or req.agent == "codex"), "unsafe query")
+    require(
+        not (req.generate or req.auto_answer)
+        or (not (client or background or req.working) and req.action == "search"),
+        "generation is HEAD files only",
+    )
     busy = getattr(e, "memory_busy", set())
-    require(len(busy) < 2 and pid not in busy, "memory busy")
     e.memory_busy = busy
+    scans = getattr(e, "memory_background", {})
+    e.memory_background = scans
+    if not background and e.cfg.agent_rag:
+        from . import atlas
+
+        atlas.interactive(e)
+    if not background and pid in scans:
+        # A foreground user should not get a spurious failure every time the
+        # background index owns their project. Never race two active readers.
+        try:
+            async with asyncio.timeout(12):
+                await scans[pid].wait()
+        except TimeoutError:
+            raise ValueError("memory busy") from None
+    require(len(busy) < 2 and pid not in busy, "memory busy")
     busy.add(pid)
+    if background:
+        scans[pid] = asyncio.Event()
+    started = time.monotonic()
     try:
-        return await retrieve(e, pid, req, query, client, background)
+        report = await retrieve(e, pid, req, query, client, background, launcher, auto)
+        if not background:
+            route = report["route"]
+            e.emit(
+                "MEMORY_SEARCH",
+                source="memory",
+                payload={
+                    "surface": "mcp" if client else "launcher" if launcher else "panel",
+                    "mode": report["mode"],
+                    "strata": route["strata"],
+                    "result": route["result"],
+                    "matches": len(report["untrusted_matches"]),
+                    "duration_ms": round((time.monotonic() - started) * 1000),
+                },
+            )
+        return report
     finally:
         busy.discard(pid)
+        if background:
+            scans.pop(pid).set()
 
 
-async def retrieve(e, pid, req, query, client, background):
-    pin, p, git, game = scope(e, pid, client)
-    rev, docs, truncated = await asyncio.to_thread(
-        repository, git, pin[4], game, set(p.knowledge), "" if background else query
+def infer_facet(labels, query_vector, vectors):
+    # These are similarities, not confidence percentages. Abstain on ties.
+    scores = sorted(
+        (
+            (math.sumprod(query_vector, unpack(v)), k)
+            for k, v in zip(labels, vectors, strict=True)
+        ),
+        reverse=True,
     )
-    if client:
+    if not scores:
+        return None
+    best, kind = scores[0]
+    if (
+        best < 0.30
+        or (len(scores) == 1 and best < 0.37)
+        or (len(scores) > 1 and best - scores[1][0] < 0.04)
+    ):
+        return None
+    return kind
+
+
+def shortlist(rows, hits, question):
+    order = sorted(range(len(rows)), key=lambda i: -hits.get(i, 0))
+    if not question:
+        return order
+    # Reserve room for multiple sources in a cold seven-passage batch.
+    first = {}
+    for i in order:
+        first.setdefault(rows[i].get("path", rows[i]["kind"]), i)
+    return list(dict.fromkeys([*islice(first.values(), 5), *order]))
+
+
+async def retrieve(e, pid, req, query, client, background, launcher, auto):
+    require(
+        not launcher or (not client and not background and req.action == "search"),
+        "invalid launcher request",
+    )
+    pin, p, git, game = scope(e, pid, client)
+    require(
+        not req.working
+        or (not client and not background and req.action in ("search", "context")),
+        "working copy is UI only",
+    )
+    parsed = terms(query)
+    smart = req.auto_answer and parsed.question
+    local_rows = []
+    fingerprint = ""
+    stale = False
+
+    def read_local():
+        return sources.pinned(e.root, git.repo.root, pid, pin[4], game, query)
+
+    if (
+        not (client or background)
+        and req.action == "search"
+        and (
+            req.working
+            or smart
+            or req.generate
+            or (req.semantic and parsed.question)
+            or (launcher and auto)
+        )
+    ):
+        local_rows, fingerprint, stale = await bounded_read(read_local)
+    isolated = bool(local_rows) and not req.working
+    wants = (req.generate or smart) and not isolated
+    catalog = []
+    catalog_stamp = ""
+    if (
+        parsed.inventory
+        and req.action == "search"
+        and not (client or background or req.working or isolated)
+    ):
+        rev = await bounded_read(head, git)
+        try:
+            catalog, catalog_stamp = await bounded_read(
+                catalogs.read, e.root, git, pid, pin[4], game, rev, parsed
+            )
+        except (
+            ValueError,
+            TypeError,
+            KeyError,
+            IndexError,
+            RecursionError,
+            OSError,
+            OverflowError,
+        ):
+            stale = True
+    if catalog:
+        docs, truncated, files = catalog, False, {}
+    elif isolated:
+        rev, docs, truncated, files = (
+            await bounded_read(head, git),
+            local_rows,
+            False,
+            {},
+        )
+    else:
+        priority = ()
+        if e.cfg.agent_rag and not (background or req.working) and query:
+            from . import atlas, briefing
+
+            if atlas.fresh(e, pid, pin, await bounded_read(head, git)):
+                candidates = await briefing.candidates_for(
+                    e, pid, atlas.keywords(query) - briefing.NOISE
+                )
+                priority = {r["path"] for r in briefing.rank(candidates, query)[:24]}
+        rev, docs, truncated, files = await bounded_read(
+            repository,
+            git,
+            pin[4],
+            game,
+            set(p.knowledge),
+            "" if background else query,
+            req.working,
+            client,
+            priority,
+        )
+        docs = local_rows + docs
+    if client or launcher or wants:
         docs = [r for r in docs if r["kind"] != "commit"]
-    records = observations(e, pid, p, client)
+    records = (
+        []
+        if req.working or launcher or wants or isolated
+        else observations(e, pid, p, client)
+    )
+    if not (client or background or isolated or catalog):
+        sources.links(docs, query)
     corpus = records + docs
-    if not background:
-        corpus.sort(key=lambda r: query.casefold() not in text_for(r).casefold())
-    rows = [r for r in corpus[:MAX_ROWS] if allowed(r, req) and safe(r["text"])]
-    hits = {} if background else await asyncio.to_thread(lexical, query, rows)
+    eligible = [r for r in corpus if allowed(r, req) and safe(r["text"])]
+    inventory_partial = truncated or stale
+    for row in eligible:
+        if row.pop("_sampled", False):
+            truncated = True
+            if row.get("listing"):
+                inventory_partial = True
+    list_answer = (
+        retrieval.listing_answer(
+            eligible, req.limit, count=parsed.count, partial=inventory_partial
+        )
+        if parsed.inventory and req.action == "search" and not (client or background)
+        else None
+    )
+    if catalog and list_answer:
+        from collections import Counter
+
+        groups = Counter(row.pop("_group") for row in catalog)
+        list_answer["text"] = (
+            "Записей в каталогах — "
+            + str(len(catalog))
+            + " · "
+            + " · ".join(f"{key} — {n}" for key, n in groups.items())
+        )
+        list_answer["count"] = len(catalog)
+    for row in eligible:
+        row.pop("_label", None)
+    counting = parsed.count and req.action == "search" and not (client or background)
+    stated = (
+        retrieval.stated_counts(eligible, parsed, req.limit)
+        if counting and not list_answer
+        else None
+    )
+    if list_answer:
+        list_answer["more"] |= inventory_partial
+        eligible = [r for r in eligible if r.get("listing")]
+    if background:
+        rows = balanced(eligible, MAX_ROWS)
+    else:
+        # Keep direct and structured matches, then spread the semantic budget.
+        ranked = sorted(eligible, key=lambda r: -relevance(r, query, parsed))
+        front = [r for r in ranked[: MAX_ROWS // 2] if relevance(r, query, parsed) > 0]
+        rows = front + balanced(ranked[len(front) :], MAX_ROWS - len(front))
+    hits = {} if background else await bounded_read(lexical, query, rows)
     keys = [sha(VERSION + text_for(row)) for row in rows]
     stored = {}
     for key, blob in e.db.execute(
@@ -388,17 +865,44 @@ async def retrieve(e, pid, req, query, client, background):
     additions = {}
     state = "TEXT"
     scores = {}
-    if req.semantic and local_order.enabled(e):
+    # Enter answers unambiguous fields immediately. For conversational
+    # launcher questions without a direct fact, use the local encoder too.
+    auto = (
+        auto
+        and launcher
+        and parsed.question
+        and not any("power" in r or "quantity" in r for r in rows)
+    )
+    paired = sources.PAIR.search(query)
+    direct = any("power" in r or "quantity" in r for r in rows) and not paired
+    question = parsed.question and not (client or background)
+    inferred = None
+    if (
+        not (list_answer or stated)
+        and (req.semantic or auto or req.generate or (smart and not direct))
+        and local_order.enabled(e)
+    ):
         state = "BUSY" if local_order.NPU.locked() else "OFFLINE"
         if state != "BUSY" and local_order.present() and not e.options()["paused"]:
-            order = sorted(range(len(rows)), key=lambda i: -hits.get(i, 0))
+            order = shortlist(rows, hits, question)
+            facets = list(
+                dict.fromkeys(k for i in order for k in rows[i].get("_facets", {}))
+            )[:4]
+            if facets:
+                facets.append("other")
+            # Edited excerpts are request-only. Keep the query and its best
+            # candidates within one hardware batch instead of re-encoding 24.
+            batch_limit = (
+                7 if req.working or isolated or (launcher and not wants) else BATCH
+            )
             missing = {}
             for i in order:
                 if keys[i] not in stored:
                     missing.setdefault(keys[i], text_for(rows[i]))
-                    if len(missing) == BATCH:
+                    if len(missing) == batch_limit - len(facets):
                         break
             inputs = [{"text": t, "task": "document"} for t in missing.values()]
+            inputs.extend({"text": DESCRIPTIONS[k], "task": "document"} for k in facets)
             if not background:
                 inputs.insert(0, {"text": query, "task": "query"})
             if inputs:
@@ -407,6 +911,9 @@ async def retrieve(e, pid, req, query, client, background):
                         vectors = await embed(inputs)
                     if not background:
                         q = unpack(vectors.pop(0))
+                    if facets:
+                        inferred = infer_facet(facets, q, vectors[-len(facets) :])
+                        del vectors[-len(facets) :]
                     additions = dict(zip(missing, vectors, strict=True))
                     stored.update(additions)
                     state = "NPU"
@@ -418,11 +925,21 @@ async def retrieve(e, pid, req, query, client, background):
                     for i, k in enumerate(keys)
                     if k in stored
                 }
+    if req.working:
+        await bounded_read(check_working, git, files)
+    if catalog:
+        require(
+            (await bounded_read(catalogs.load, e.root, git.repo.root, pid))[1]
+            == catalog_stamp,
+            "changed catalog",
+        )
+    if fingerprint:
+        require(
+            (await bounded_read(read_local))[1] == fingerprint, "changed local source"
+        )
     # Re-check all sources after the slow boundary. Never return a stale match.
     current, _, other, _ = scope(e, pid, client)
-    require(
-        current == pin and await asyncio.to_thread(head, other) == rev, "stale revision"
-    )
+    require(current == pin and await bounded_read(head, other) == rev, "stale revision")
     if getattr(e, "live_memory_config", False):
         from .policy import load
 
@@ -430,31 +947,99 @@ async def retrieve(e, pid, req, query, client, background):
         require(fresh.model_dump() == e.cfg.model_dump(), "configuration changed")
     current, profile, _, _ = scope(e, pid, client)
     require(
-        current == pin and records == observations(e, pid, profile, client),
+        current == pin
+        and (
+            req.working
+            or launcher
+            or wants
+            or isolated
+            or records == observations(e, pid, profile, client)
+        ),
         "stale memory",
     )
-    if req.semantic and local_order.enabled(e):
+    if (
+        (not launcher or wants)
+        and not (req.working or isolated or list_answer or counting)
+        and (req.semantic or wants)
+        and local_order.enabled(e)
+    ):
         with e.transaction():
-            keep = sorted({sha(VERSION + text_for(row)) for row in corpus[:MAX_ROWS]})
-            e.db.execute(
-                "DELETE FROM memory_vectors WHERE project=? AND digest NOT IN (SELECT value FROM json_each(?))",
-                (pid, json.dumps(keep)),
-            )
+            # A narrowed query or client cannot evict other current sources.
+            # Only the canonical pass reconciles the complete bounded index.
+            if background:
+                keep = sorted(set(keys))
+                e.db.execute(
+                    "DELETE FROM memory_vectors WHERE project=? AND digest NOT IN (SELECT value FROM json_each(?))",
+                    (pid, json.dumps(keep)),
+                )
+            else:
+                # A lexical overlay depends on the query and is never part of
+                # the durable semantic index. Keep only deterministic windows.
+                stable = {
+                    keys[i]
+                    for i, r in enumerate(rows)
+                    if (
+                        "end_line" in r
+                        and not r.get("table_row")
+                        and not r.get("listing")
+                    )
+                    or "path" not in r
+                }
+                additions = {k: v for k, v in additions.items() if k in stable}
+                free = (
+                    2 * MAX_ROWS
+                    - e.db.execute(
+                        "SELECT COUNT(*) FROM memory_vectors WHERE project=?", (pid,)
+                    ).fetchone()[0]
+                )
+                additions = dict(islice(additions.items(), max(0, free)))
             e.db.executemany(
                 "INSERT OR REPLACE INTO memory_vectors VALUES(?,?,?)",
                 ((pid, k, v) for k, v in additions.items()),
             )
-            if not client:
-                done = background and set(keys) <= stored.keys()
+            if background:
+                done = set(keys) <= stored.keys()
                 stamp = stamp_for(pin, records) if done else ""
                 e.db.execute(
                     "INSERT OR REPLACE INTO memory_scans VALUES(?,?,?,?)",
                     (pid, rev, time.time(), stamp),
                 )
+            elif not client:
+                e.db.execute(
+                    "INSERT INTO memory_scans VALUES(?,?,?,?) ON CONFLICT(project) DO UPDATE SET stamp='' WHERE memory_scans.revision!=excluded.revision",
+                    (pid, rev, time.time(), ""),
+                )
+    for i, row in enumerate(rows):
+        options = row.pop("_facets", {})
+        if options:
+            # Remove the shortlist-only boost. Suggestions stay distinct from
+            # explicit values and are never treated as proof of the intent.
+            hits[i] = hits.get(i, 0) - 1.5
+            if inferred in options and scores.get(i, 0) >= 0.35:
+                row["suggestion"] = options[inferred]
+
+    def ranking(i):
+        lexical_score = hits.get(i, 0)
+        similarity = max(0, scores.get(i, 0))
+        if question and state == "NPU" and lexical_score < 3:
+            return (
+                min(1.0, lexical_score) * 0.45
+                + similarity * 2
+                + 0.20 * ("suggestion" in rows[i])
+            )
+        return lexical_score + similarity
+
     rank = sorted(
         (i for i in range(len(rows)) if i in hits or scores.get(i, -1) >= 0.35),
-        key=lambda i: -(hits.get(i, 0) + max(0, scores.get(i, 0))),
+        key=lambda i: -ranking(i),
     )
+    answering = (
+        question
+        and req.action == "search"
+        and (launcher or req.auto_answer or req.generate or req.working or req.semantic)
+    )
+    if (answering or counting) and not list_answer:
+        rank = retrieval.select_evidence(rows, rank, parsed, scores)
     if req.action == "related":
         rank = [i for i in rank if rows[i]["text"].casefold() != query.casefold()]
     if req.action == "context":
@@ -464,7 +1049,26 @@ async def retrieve(e, pid, req, query, client, background):
             first.setdefault(rows[i]["kind"], i)
         rank = list(dict.fromkeys([*first.values(), *rank]))
     result = []
-    for i in rank[: req.limit]:
+    for i in rank:
+        if len(result) >= req.limit:
+            break
+        row = rows[i]
+        if counting and any(
+            row.get("path")
+            and row["path"] == other.get("path")
+            and row["line"] == other["line"]
+            for other in result
+        ):
+            continue
+        if "path" in row and any(
+            row["path"] == other.get("path")
+            and (row["text"] in other["text"] or other["text"] in row["text"])
+            and other["line"] <= row.get("end_line", row["line"])
+            and row["line"] <= other.get("end_line", other["line"])
+            and not ("power" in row or "quantity" in row)
+            for other in result
+        ):
+            continue
         result.append(
             dict(
                 rows[i],
@@ -475,8 +1079,70 @@ async def retrieve(e, pid, req, query, client, background):
                 else "semantic",
             )
         )
+    answer = None
+    route = {"strata": "SKIPPED", "result": "MATCHES"}
+    if isolated or (local_rows and req.working):
+        route["result"] = "LOCAL"
+    table = [r for r in eligible if r.get("table_row")]
+    if list_answer:
+        answer = list_answer
+    elif counting:
+        answer = stated or {"status": "INSUFFICIENT"}
+        if answer["status"] == "INSUFFICIENT":
+            # Never flood the launcher with incidental UI strings and identifiers.
+            result = [
+                r
+                for r in result
+                if PurePosixPath(r.get("path", "")).suffix in DOCS
+                and re.search(r"\d", r["text"])
+            ][:3]
+    elif (
+        question
+        and req.action == "search"
+        and not result
+        and (launcher or req.auto_answer or req.generate or req.semantic or req.working)
+    ):
+        answer = {"status": "INSUFFICIENT"}
+    elif table and (smart or req.generate or req.working or req.semantic):
+        same_table = len({(r["path"], r["table_id"]) for r in table}) == 1
+        labels = {r["text"].split(" · ")[0].casefold() for r in table}
+        if same_table and (
+            not paired or (len(table) == len(labels) == 2 and sources.focus(query))
+        ):
+            answer = {
+                "status": "EXTRACT",
+                "text": " · ".join(r["text"] for r in table[:3]),
+                "citations": [
+                    {
+                        "path": r["path"],
+                        "line": r["line"],
+                        "end_line": r["line"],
+                        "quote": r["text"],
+                    }
+                    for r in table[:3]
+                ],
+            }
+        else:
+            answer = {"status": "INSUFFICIENT"}
+    elif wants and (req.generate or not direct):
+        from . import rag
+
+        if paired:
+            answer = {"status": "INSUFFICIENT"}
+        else:
+            answer = await rag.generate(
+                e, pid, query, result, pin, rev, game, route=route
+            )
+    if answer:
+        route["result"] = answer["status"]
     return {
+        **({"answer": answer} if answer else {}),
+        "route": route,
+        "local_source": bool(local_rows),
+        "local_stale": stale,
         "project": pid,
+        "working": req.working,
+        "power_query": parsed.power,
         "revision": rev,
         "knowledge_stale": bool(p.knowledge and rev != p.verified_revision),
         "mode": state,
@@ -488,7 +1154,9 @@ async def retrieve(e, pid, req, query, client, background):
 
 
 def stamp_for(pin, records):
-    return sha(VERSION + repr(pin) + json.dumps(records, sort_keys=True))
+    return sha(
+        VERSION + "sections-v2:" + repr(pin) + json.dumps(records, sort_keys=True)
+    )
 
 
 async def advance(e):
@@ -522,7 +1190,7 @@ async def advance(e):
         pin, p, git, _ = scope(e, pid, False)
         if (
             stamp == stamp_for(pin, observations(e, pid, p, False))
-            and await asyncio.to_thread(head, git) == rev
+            and await bounded_read(head, git) == rev
         ):
             return
     await search(e, pid, Search(query="index"), background=True)

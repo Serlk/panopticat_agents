@@ -71,7 +71,11 @@ def snapshot(e, pid=None, include_jobs=True):
                     else health
                 ),
                 health=health if pool["state"] == "CLOSED" else pool["state"],
-                active=len(running),
+                active=len(running)
+                + int(
+                    bool(getattr(a, "consulting", None))
+                    and (not pid or a.consulting == pid)
+                ),
                 active_sessions=sum(bool(j.get("sid")) for j in running),
                 completed=sum(
                     bool(x.get("end")) and x.get("failed") == False for x in attempts
@@ -226,7 +230,9 @@ async def perform(e, x):
     else:
         require(key in r.adapters, "unknown provider")
         a = r.adapters[key]
-        active = any(j["owner"] == key and j["status"] == "RUNNING" for j in e.all())
+        active = bool(getattr(a, "consulting", None)) or any(
+            j["owner"] == key and j["status"] == "RUNNING" for j in e.all()
+        )
         state = "provider/" + key
         if action == "auth":
             out.update(message=a.auth())

@@ -181,10 +181,10 @@ async def test_freshness(e):
 
     class Node:
         def __init__(self):
-            self.status = {"active": 1, "queued": 0}
+            self.status = {"loaded": True, "active": 1, "queued": 0}
 
-        def reason(self, *, existing=False):
-            return ""
+        def admission(self, *, existing=False):
+            return "node_busy" if self.status["active"] else ""
 
         async def poll(self, force=False):
             assert force

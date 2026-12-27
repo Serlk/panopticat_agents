@@ -223,3 +223,72 @@ def test_codex_timeout_event_is_typed_and_bounded():
         )
         is None
     )
+
+
+def test_attempt_window_includes_failover_and_excludes_expired(e, monkeypatch):
+    monkeypatch.setattr(usage.time, "time", lambda: 25000)
+    task = {
+        "task_id": "a" * 32,
+        "project": "demo",
+        "owner": "codex",
+        "attempts": [
+            {"provider": "kimi", "at": 6999},
+            {"provider": "kimi", "failed": True, "at": 7000},
+            {"provider": "codex", "at": 23000},
+        ],
+    }
+    e.db.execute(
+        "INSERT INTO jobs VALUES(?,?,?)", (task["task_id"], "demo", json.dumps(task))
+    )
+    codex, kimi = usage.breakdown(e)
+    assert (kimi["recent_attempts"], kimi["last_attempt"]) == (1, 7000)
+    assert (codex["recent_attempts"], codex["last_attempt"]) == (1, 23000)
+
+
+def test_matched_comparison_counts_review_once_and_supports_negative_savings():
+    from worker import supervision
+
+    def task(i, provider, cost=None):
+        a = {"provider": provider, "failed": False, "end": 2}
+        if cost is not None:
+            a["transport_usage"] = {
+                "input_tokens": cost - 10,
+                "cached_input_tokens": 20,
+                "output_tokens": 10,
+            }
+        return {
+            "project": "demo",
+            "task_id": str(i),
+            "owner": provider,
+            "kind": "analyze",
+            "phase": "analyze",
+            "status": "COMPLETED",
+            "attempts": [a],
+            "summary": "ok",
+            "paths": ["a.py"],
+        }
+
+    jobs = [task(i, "codex", v) for i, v in enumerate([80, 100, 500])]
+    other = task("other", "kimi")
+    other["operator_rating"] = {"stamp": supervision.stamp(other), "value": 1}
+    review = task("review", "codex", 135)
+    review["advisory"] = {"source": "other"}
+    jobs.extend([other, review])
+    row = usage.comparison(jobs)[0]
+    assert (row["matched"], row["baseline"] - row["actual"], row["review_tokens"]) == (
+        1,
+        -35,
+        135,
+    )
+    review["attempts"][0]["transport_usage"].pop("output_tokens")
+    row = usage.comparison(jobs)[0]
+    assert row["matched"] == row["measured_reviews"] == 0 and row["reviews"] == 1
+    jobs.pop()
+    jobs[0]["project"] = "control"
+    assert sum(r["matched"] for r in usage.comparison(jobs)) == 0
+    jobs[0]["project"] = "demo"
+    jobs[0]["category"] = "other"
+    assert not usage.comparison(jobs)[0]["matched"]
+    other["attempts"].append(task(5, "codex", 77)["attempts"][0])
+    row = usage.comparison(jobs)[0]
+    assert row["fallback_tokens"] == 77 and not row["matched"]

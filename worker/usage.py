@@ -2,6 +2,7 @@
 
 import json
 import re
+import time
 from collections import defaultdict
 
 TOKEN_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens")
@@ -94,8 +95,9 @@ def transport_bytes(row):
 def breakdown(e):
     """Report observed counters. Missing usage stays null, even for old attempts."""
     rows = {}
+    now = time.time()
 
-    def add(project, provider, model, source, count, measured):
+    def add(project, provider, model, source, count, measured, times=()):
         key = (project or "", provider, model_name(model), source)
         row = rows.setdefault(
             key,
@@ -108,6 +110,12 @@ def breakdown(e):
                 **dict.fromkeys((*TOKEN_FIELDS, "requests", "measured_requests")),
             },
         )
+        if source == "worker":
+            stamps = [at for at in times if type(at) in (float, int) and 0 < at <= now]
+            row["recent_attempts"] = row.get("recent_attempts", 0) + sum(
+                at >= now - 18000 for at in stamps
+            )
+            row["last_attempt"] = max([row.get("last_attempt") or 0, *stamps]) or None
         row["attempts"] += count
         row["measured"] += int(any(k in measured for k in TOKEN_FIELDS))
         for k, v in measured.items():
@@ -145,6 +153,7 @@ def breakdown(e):
                     "worker",
                     count,
                     transport_bytes(task),
+                    (step[0] for step in task["history"] if step[1] == "RUNNING"),
                 )
             continue
 
@@ -174,6 +183,298 @@ def breakdown(e):
             transfer = transport_bytes(attempt)
             if not transfer and len(attempts) == 1:
                 transfer = transport_bytes(task)
-            add(project, provider, model, "worker", 1, (measured or {}) | transfer)
+            add(
+                project,
+                provider,
+                model,
+                "worker",
+                1,
+                (measured or {}) | transfer,
+                (attempt.get("at"),),
+            )
 
     return [rows[key] for key in sorted(rows)]
+
+
+def comparison(jobs):
+    """Estimate *worker Codex* displacement only on a matched, verified subset."""
+    from statistics import median
+
+    from . import supervision
+
+    stats = {}
+    groups = defaultdict(list)
+    candidates = []
+    review_costs = defaultdict(list)
+    for job in jobs:
+        pid = job["project"]
+        row = stats.setdefault(
+            pid,
+            {
+                "project_id": pid,
+                "delegated": 0,
+                "matched": 0,
+                "baseline": 0,
+                "actual": 0,
+                "reviews": 0,
+                "measured_reviews": 0,
+                "review_tokens": 0,
+                "fallbacks": 0,
+                "measured_fallbacks": 0,
+                "fallback_tokens": 0,
+            },
+        )
+        attempts = job.get("attempts") or []
+        link = job.get("advisory") or {}
+        external = False
+        direct = []
+        for a in attempts:
+            if a["provider"] != "codex":
+                external = True
+                continue
+            measured = tokens(a.get("transport_usage"))
+            cost = (
+                measured["input_tokens"] + measured["output_tokens"]
+                if {"input_tokens", "output_tokens"} <= measured.keys()
+                else None
+            )
+            direct.append(cost)
+            if link:
+                review_costs[link["source"]].append(cost)
+            purpose = (
+                "review"
+                if link or job.get("role") in ("code_reviewer", "security_reviewer")
+                else "fallback"
+                if external
+                else None
+            )
+            if purpose:
+                row[purpose + "s"] += 1
+                if cost is not None:
+                    row["measured_" + purpose + "s"] += 1
+                    row[purpose + "_tokens"] += cost
+        if (
+            link
+            or job.get("triage")
+            or job.get("order_digest")
+            or job.get("role") in ("code_reviewer", "security_reviewer")
+            or not attempts
+        ):
+            continue
+        if attempts[0]["provider"] != "codex":
+            row["delegated"] += 1
+        if (
+            job.get("kind") not in (*supervision.READ, "task")
+            or job.get("cleaned")
+            or job.get("local_only")
+        ):
+            continue
+        group = (
+            pid,
+            job["kind"],
+            job.get("role"),
+            job.get("category"),
+            job.get("complexity"),
+            job.get("risk"),
+            job.get("mode"),
+            bool(job.get("static_read")),
+            len(job.get("paths", [])),
+        )
+        if None in direct or not all(a.get("end") for a in attempts):
+            continue
+        if external:
+            if attempts[0]["provider"] != "codex" and supervision.outcome(job) == 1:
+                candidates.append((group, job, sum(direct)))
+        elif (
+            (
+                job.get("status") == "COMPLETED"
+                and job["kind"] in supervision.READ
+                and len(attempts) == 1
+                and attempts[0].get("failed") is False
+                and supervision.rating(job) != -1
+            )
+            or job["kind"] == "task"
+            and supervision.outcome(job) == 1
+        ):
+            groups[group].append(sum(direct))
+    baselines = {
+        key: round(median(costs)) for key, costs in groups.items() if len(costs) >= 3
+    }
+    for group, job, cost in candidates:
+        reviews = review_costs[job["task_id"]]
+        if (
+            group not in baselines
+            or None in reviews
+            or (job.get("codex_rating") and not reviews)
+        ):
+            continue
+        row = stats[group[0]]
+        row["matched"] += 1
+        row["actual"] += cost + sum(reviews)
+        row["baseline"] += baselines[group]
+    return list(stats.values())
+
+
+def rag_report(e, jobs):
+    """Separate measured spend from the effectiveness of context selection."""
+    from statistics import median
+
+    from . import supervision
+
+    stats = {}
+    groups = defaultdict(lambda: [[], []])
+
+    def row(pid):
+        return stats.setdefault(
+            pid,
+            dict.fromkeys(
+                (
+                    "files",
+                    "ready",
+                    "skipped",
+                    "pending",
+                    "units",
+                    "vectors",
+                    "requests",
+                    "npu",
+                    "cache",
+                    "milliseconds",
+                    "hits",
+                    "bytes",
+                    "worker",
+                    "chat",
+                    "mcp",
+                    "selected",
+                    "candidates",
+                    "attempts",
+                    "measured",
+                    "input",
+                    "output",
+                    "calls",
+                    "repeated",
+                    "with_context",
+                    "without_context",
+                    "unknown",
+                    "matched",
+                    "baseline",
+                    "actual",
+                    "verified",
+                    "rejected",
+                ),
+                0,
+            )
+            | {"project": pid, "revision": None, "checked": None, "kinds": {}},
+        )
+
+    for (
+        record
+    ) in e.db.execute("""SELECT p.project,p.revision,p.checked,p.total,p.skipped,
+        COUNT(*) FILTER(WHERE f.state='pending') AS pending,
+        COUNT(*) FILTER(WHERE f.state='skipped') AS ignored,
+        COUNT(*) FILTER(WHERE f.state='ready') AS ready
+        FROM rag_projects p LEFT JOIN rag_files f USING(project) GROUP BY p.project"""):
+        row(record["project"]).update(
+            revision=record["revision"],
+            checked=record["checked"],
+            files=record["total"] + record["skipped"],
+            skipped=record["skipped"] + record["ignored"],
+            pending=record["pending"],
+            ready=record["ready"],
+        )
+    for pid, kind, n, encoded in e.db.execute(
+        "SELECT project,kind,COUNT(*),COUNT(*) FILTER(WHERE length(vector)=1024) FROM rag_units GROUP BY project,kind"
+    ):
+        r = row(pid)
+        r["units"] += n
+        r["vectors"] += encoded
+        r["kinds"][kind] = n
+    for event in e.db.execute("""SELECT project_id,json_extract(sanitized_payload,'$.surface') AS surface,
+      count(*) AS requests,sum(json_extract(sanitized_payload,'$.mode')='NPU') AS npu,
+      sum(json_extract(sanitized_payload,'$.mode')='CACHE') AS cache,
+      sum(json_extract(sanitized_payload,'$.duration_ms')) AS milliseconds,
+      sum(json_extract(sanitized_payload,'$.selected')>0) AS hits,
+      sum(json_extract(sanitized_payload,'$.selected')) AS selected,
+      sum(json_extract(sanitized_payload,'$.candidates')) AS candidates,
+      sum(json_extract(sanitized_payload,'$.bytes')) AS bytes
+      FROM events WHERE event_type='RAG_CONTEXT' AND source='memory'
+      GROUP BY project_id,surface"""):
+        r = row(event["project_id"])
+        for k in (
+            "requests",
+            "npu",
+            "cache",
+            "milliseconds",
+            "hits",
+            "bytes",
+            "selected",
+            "candidates",
+        ):
+            r[k] += event[k] or 0
+        if event["surface"] in ("worker", "chat", "mcp"):
+            r[event["surface"]] += event["requests"]
+    for t in jobs:
+        attempts = t.get("attempts", [])
+        if t.get("advisory") or t.get("order_digest") or t.get("triage"):
+            continue
+        r = row(t["project"])
+        for a in attempts:
+            info = a.get("rag")
+            if info is None:
+                r["unknown"] += 1
+                continue
+            r["attempts"] += 1
+            r["calls"] += info.get("tool_calls", 0)
+            r["repeated"] += info.get("repeated_pages", 0)
+            selected = bool(info["selected"])
+            r["with_context" if selected else "without_context"] += 1
+            data = tokens(a.get("transport_usage"))
+            if not {"input_tokens", "output_tokens"} <= data.keys():
+                continue
+            r["measured"] += 1
+            r["input"] += data["input_tokens"]
+            r["output"] += data["output_tokens"]
+            # Compare only explicit disabled runs vs successful insertions.
+            # An empty selection or hardware failure isn't a control group.
+            if (
+                (not selected and info["mode"] != "DISABLED")
+                or len(attempts) != 1
+                or not a.get("end")
+                or a.get("failed") is not False
+                or t.get("status") not in {"APPLIED", "COMPLETED"}
+                or t.get("cleaned")
+            ):
+                continue
+            outcome = supervision.outcome(t)
+            if outcome in (-1, 1):
+                r["verified" if outcome == 1 else "rejected"] += 1
+            if (
+                outcome == -1
+                or not a.get("model")
+                or a["model"] == "UNKNOWN"
+                or t.get("kind") == "task"
+                and outcome != 1
+            ):
+                continue
+            key = (
+                t["project"],
+                a["provider"],
+                a["model"],
+                t.get("category"),
+                t.get("role"),
+                t.get("kind"),
+                t.get("complexity"),
+                t.get("risk"),
+                t.get("mode"),
+                bool(t.get("static_read")),
+                len(t.get("paths", [])),
+            )
+            groups[key][int(selected)].append(
+                data["input_tokens"] + data["output_tokens"]
+            )
+    for group, (off, on) in groups.items():
+        if min(len(off), len(on)) >= 3:
+            r = stats[group[0]]
+            r["matched"] += len(on)
+            r["actual"] += sum(on)
+            r["baseline"] += round(median(off) * len(on))
+    return list(stats.values())

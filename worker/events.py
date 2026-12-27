@@ -36,8 +36,12 @@ def public(value, limit=1024):
 
 class Bus:
     def schema(self):
+        from .atlas import SCHEMA
+
+        self.db.executescript(SCHEMA)
         self.db.executescript("""
         CREATE TABLE IF NOT EXISTS events(event_id INTEGER PRIMARY KEY AUTOINCREMENT,timestamp REAL,source TEXT,agent_id TEXT,session_id TEXT,project_id TEXT,task_id TEXT,event_type TEXT,severity TEXT,sanitized_payload TEXT,correlation_id TEXT,schema_version INTEGER,dedupe TEXT UNIQUE);
+        CREATE INDEX IF NOT EXISTS rag_event_counts ON events(event_type,project_id) WHERE event_type='RAG_CONTEXT';
         CREATE TABLE IF NOT EXISTS registry(id TEXT PRIMARY KEY,root TEXT UNIQUE,info TEXT,archived INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS cards(id TEXT PRIMARY KEY,project TEXT NOT NULL,body TEXT NOT NULL,version INTEGER NOT NULL,job_id TEXT UNIQUE);
         CREATE TABLE IF NOT EXISTS memory_vectors(project TEXT,digest TEXT,vector BLOB,PRIMARY KEY(project,digest));
@@ -205,7 +209,10 @@ class Bus:
         )
         if row:
             with self.transaction():
+                from .atlas import clear
                 from .registry import migrate
+
+                clear(self.db, row[0])
 
                 migrate(self, row[0], project)
                 self.db.execute("DELETE FROM memory_vectors WHERE project=?", (row[0],))

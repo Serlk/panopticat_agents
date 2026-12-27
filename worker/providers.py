@@ -28,6 +28,12 @@ ERRORS = {
 WAIT = "WAITING_FOR_PROVIDER"
 
 
+def can_wake(t):
+    return t.get("provider") == "strata" and not any(
+        t.get(k) for k in ("triage", "advisory", "order_digest")
+    )
+
+
 def checkpoint(t):
     p = t.get("profile", {})
     return {
@@ -134,7 +140,7 @@ class Registry:
         )
         return percent, rows
 
-    def usable(self, a):
+    def usable(self, a, *, on_demand=False):
         settings = self.options(a.id)
         b = self.pool(a)
         return (
@@ -146,7 +152,12 @@ class Registry:
             and b["state"] != "OPEN"
             and not b["probe"]
             and self.quota(a)[0] != 0
-            and a.probe(self.e.cfg) == "CONFIGURED"
+            and a.probe(self.e.cfg)
+            in (
+                ("CONFIGURED", "ON_DEMAND")
+                if on_demand and a.id == "strata"
+                else ("CONFIGURED",)
+            )
         )
 
     def lead(self):
@@ -346,13 +357,8 @@ class Registry:
                 continue
             if key == "strata":
                 node = getattr(self.adapters[key], "node", None)
-                if node and node.reason():
-                    reason = node.reason()
-                    continue
-                if node and (
-                    node.status.get("active") != 0 or node.status.get("queued") != 0
-                ):
-                    reason = "node_busy"
+                if node and node.admission():
+                    reason = node.admission()
                     continue
             a = self.adapters[key]
             if (
@@ -377,7 +383,7 @@ class Registry:
             if not context.matches_selection(e, p, profile, key):
                 reason = "skill_changed"
                 continue
-            if not self.usable(a):
+            if not self.usable(a, on_demand=can_wake(t)):
                 reason = self.pool(a)["reason"] or "provider_unavailable"
                 if key == "strata":
                     from . import supervision
@@ -399,6 +405,11 @@ class Registry:
                 and key == attempts[-1]["provider"]
                 and self.pool(a)["state"] != "HALF_OPEN"
                 and attempts[-1].get("reason") != "interrupted"
+                and not (
+                    key == "strata"
+                    and t.get("read_retry") == "pending"
+                    and attempts[-1].get("reason") == "INCOMPLETE"
+                )
                 and (self.options(key).get("last_success") or 0) <= attempts[-1]["at"]
             ):
                 reason = "awaiting_recovery"
@@ -452,11 +463,13 @@ class Registry:
     def begin(self, t, pid, why):
         a = self.adapters[pid]
         i = t["task_id"]
-        require(self.stopped(t) and self.usable(a), "busy")
+        require(self.stopped(t) and self.usable(a, on_demand=can_wake(t)), "busy")
         if a.pool == "kimi":
             require(self.e.permit(i), "busy")
         elif self.pool(a)["state"] == "HALF_OPEN":
             self.save("pool/" + a.pool, probe=i)
+        if pid == "strata" and t.get("read_retry") == "pending":
+            t["read_retry"] = "started"
         prev = t.pop("previous_owner", t["owner"])
         if prev != pid:
             t["sid"] = None
@@ -498,6 +511,10 @@ class Registry:
             attempt["failed"] = None
             self.release_probe(a.pool, t["task_id"])
             return
+        self.record_failure(a, error, t)
+
+    def record_failure(self, a, error, t=None):
+        b = self.pool(a)
         self.save("provider/" + a.id, last_failure=time.time())
         if a.id == "strata" and error.reason == "uncertain":
             self.quarantine_strata()
@@ -536,7 +553,7 @@ class Registry:
             "PROVIDER_UNAVAILABLE",
             t,
             level="warning",
-            payload={"pool": a.pool, "error": attempt["reason"]},
+            payload={"pool": a.pool, "error": ERRORS.get(error.reason, error.reason)},
         )
         if error.reason == "quota":
             self.e.emit("QUOTA_EXCEEDED", t)
@@ -569,8 +586,12 @@ class Registry:
         self.lead()
         jobs = e.all()
         for pid in self.adapters:
-            if self.options(pid)["draining"] and not any(
-                t["owner"] == pid and t["status"] == "RUNNING" for t in jobs
+            if (
+                self.options(pid)["draining"]
+                and not getattr(self.adapters[pid], "consulting", None)
+                and not any(
+                    t["owner"] == pid and t["status"] == "RUNNING" for t in jobs
+                )
             ):
                 self.save("provider/" + pid, enabled=False, draining=False)
                 e.emit("PROVIDER_CHANGED", source="orchestrator", agent=pid)

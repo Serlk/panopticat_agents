@@ -80,7 +80,10 @@ def projected(data):
             result[key] = v
     for key, allowed in (
         ("service", ("active", "inactive", "activating", "deactivating", "failed")),
-        ("profile", ("compact-32.json", "compact-64.json")),
+        (
+            "profile",
+            ("compact-32.json", "compact-64.json", "auto-32.json", "auto-64.json"),
+        ),
         ("model", (strata.MODEL,)),
     ):
         result[key] = data.get(key) if data.get(key) in allowed else "UNKNOWN"
@@ -241,16 +244,28 @@ class Node:
             return "GAMING"
         if x["mode"] in ("transition", "busy", "offline", "unready"):
             return x["mode"].upper()
-        if not x["loaded"] or x["mode"] == "standby":
-            return "AUTO_SLEEP" if x["auto"] else "STANDBY"
         if (
             x["model"] != strata.MODEL
             or x.get("context") != 32768
-            or x["profile"] != "compact-32.json"
+            or x["profile"] != ("auto-32.json" if x["auto"] else "compact-32.json")
         ):
             return "PROFILE_UNSUPPORTED"
         if x["service"] != "active":
             return "UNREADY"
+        if x["mode"] == "standby" and not x["loaded"]:
+            return "AUTO_SLEEP" if x["auto"] else "STANDBY"
+        return "" if x["mode"] == "ai" and x["loaded"] else "UNREADY"
+
+    def admission(self, *, existing=False):
+        """Check ordinary inference eligibility, never authorize a mode change."""
+        reason = self.reason(existing=existing)
+        if reason in {"STANDBY", "AUTO_SLEEP"}:
+            if self.blocked:
+                return "MODE_DRAIN"
+        elif reason:
+            return reason
+        if self.status["active"] != 0 or self.status["queued"] != 0:
+            return "node_busy"
         return ""
 
     def projection(self):
@@ -351,9 +366,12 @@ class Node:
                     return
                 if (
                     target == "standby"
-                    and not x["auto"]
                     and x["mode"] == "standby"
+                    and x["service"] == "active"
+                    and not x["manual"]
                     and not x["loaded"]
+                    and x["active"] == 0
+                    and x["queued"] == 0
                 ):
                     return
                 if self.reason(existing=True) == "PROFILE_UNSUPPORTED":

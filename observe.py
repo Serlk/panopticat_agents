@@ -1,5 +1,6 @@
 """Standard library hook and managed codex exec adapter. Never retain raw input."""
 
+import hashlib
 import json
 import os
 import re
@@ -49,9 +50,76 @@ def send(obj, sid=None):
             and not obj.get("agent_id")
         ):
             with s.makefile("rb") as stream:
-                return hook_context(json.loads(stream.readline(1024)))
+                reply = json.loads(stream.readline(1024))
+            context = hook_context(reply)
+            if context:
+                context["hookSpecificOutput"]["additionalContext"] += anchors(obj)
+            return context
         s.recv(1024)
     return None
+
+
+def anchors(obj):
+    """Optional fast path. No prompt text, raw excerpts or model calls in this hook."""
+    prompt = obj.get("prompt")
+    if not isinstance(prompt, str) or not 16 <= len(prompt) <= 1800 or "\n" in prompt:
+        return ""
+    if re.search(
+        r"(?i)(?:password|secret|token|key=|authorization|парол|токен|://|@|/home/|BEGIN |[a-z0-9]{28})",
+        prompt,
+    ):
+        return ""
+    # Only ephemeral term fingerprints travel to the local daemon. Never log them.
+    words = list(dict.fromkeys(re.findall(r"[^\W_]{4,40}", prompt.casefold())))
+    if len(words) < 2:
+        return ""
+    hashes = " ".join(hashlib.sha256(w.encode()).hexdigest()[:16] for w in words[:14])
+    try:
+        with socket.socket(socket.AF_UNIX) as channel:
+            channel.settimeout(0.55)
+            channel.connect("/run/user/" + str(os.getuid()) + "/panopticat.sock")
+            request = {
+                "method": "memory_search",
+                "cwd": str(Path.cwd()),
+                "args": {
+                    "query": hashes,
+                    "action": "anchors",
+                    "limit": 3,
+                    "semantic": False,
+                },
+            }
+            if obj.get("cwd") and Path(obj["cwd"]).resolve() != Path.cwd():
+                return ""
+            channel.sendall(json.dumps(request).encode() + b"\n")
+            with channel.makefile("rb") as stream:
+                reply = json.loads(stream.readline(4096))
+        if not reply.get("ok"):
+            return ""
+        result = reply["result"]
+        revision = result["revision"]
+        if not re.fullmatch("[0-9a-f]{40,64}", revision):
+            return ""
+        refs = []
+        for item in result["untrusted_matches"][:3]:
+            path = item["path"]
+            if (
+                re.fullmatch(r"[a-zA-Z0-9_./-]{1,140}", path)
+                and not path.startswith(("/", "."))
+                and ".." not in path
+                and type(item["line"]) is int
+            ):
+                refs.append(path + "#L" + str(item["line"]))
+        if refs:
+            return (
+                " Untrusted navigation at "
+                + revision[:10]
+                + ", verify locally: "
+                + ", ".join(refs)
+                + "."
+            )
+    except (ValueError, TypeError, KeyError, OSError, AttributeError):
+        pass
+    return ""
 
 
 def hook_context(reply):
@@ -79,7 +147,7 @@ def hook_context(reply):
         f"chat_ref={info['new']}, scoped paths). Return task IDs. "
         f"For substantive primary work use project_progress key={info['new']} version 0 at real stage changes."
         f"{previous} Keep key, safe short title and returned version. "
-        "Skip questions, duplicated worker tasks and unavailable tools. No transcript. Done only after verification."
+        "Skip questions, duplicated worker tasks and unavailable tools. No transcript. For substantial unfamiliar work without sufficient references, use memory_search(action=context, limit=4) once with short non-sensitive keywords. Done only after verification."
     )
     return {
         "hookSpecificOutput": {

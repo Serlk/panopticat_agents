@@ -5,7 +5,17 @@ from pathlib import Path
 
 import uvicorn
 
-from . import discovery, git_center, limits, local_order, memory, strata, strata_mode
+from . import (
+    atlas,
+    discovery,
+    git_center,
+    knowledge_socket,
+    limits,
+    local_order,
+    memory,
+    strata,
+    strata_mode,
+)
 from .center import app_for
 from .engine import Engine
 from .ipc import address, heartbeat, listen, reconcile
@@ -40,7 +50,10 @@ async def main():
             cloud.bind(e, pid)
         await reconcile(e)
         app = app_for(e, Path.home() / ".local/share/kimi-worker/web", live=True)
-        async with await listen(e, address()):
+        async with (
+            await listen(e, address()),
+            knowledge_socket.optional(e),
+        ):
             tasks = [
                 asyncio.create_task(f())
                 for f in (
@@ -52,6 +65,8 @@ async def main():
                     lambda: limits.monitor(e),
                     lambda: local_order.monitor(e),
                     lambda: memory.monitor(e),
+                    lambda: atlas.monitor(e),
+                    lambda: atlas.encode_pending(e),
                 )
             ]
             try:

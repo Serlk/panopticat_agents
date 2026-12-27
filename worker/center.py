@@ -314,7 +314,11 @@ def view(t, cfg=None):
     return {
         **{k: v for k, v in compact(t).items() if k != "inspection"},
         **(
-            {"result_stamp": supervision.stamp(t), "rating": supervision.rating(t)}
+            {
+                "result_stamp": supervision.stamp(t),
+                "rating": supervision.rating(t),
+                "assessment": supervision.assessment(t),
+            }
             if supervision.assessable(t)
             else {}
         ),
@@ -415,9 +419,8 @@ def strata_status(e):
     jobs = [j for j in e.all() if j.get("provider") == "strata"]
     return {
         "health": health,
-        "active": sum(
-            j["status"] == "RUNNING" and j["owner"] == "strata" for j in jobs
-        ),
+        "active": int(bool(getattr(a, "consulting", None)))
+        + sum(j["status"] == "RUNNING" and j["owner"] == "strata" for j in jobs),
         "queued": sum(j["status"] in {"QUEUED", "WAITING_FOR_PROVIDER"} for j in jobs),
         "metrics": a.metrics if not a.node or not a.node.reason() else {},
         "node": a.node.projection() if a.node else None,
@@ -551,6 +554,8 @@ def app_for(e, frontend=None, live=False):
             "strata": strata_status(e),
             "codex_usage": usage.codex_usage(e),
             "model_usage": usage.breakdown(e),
+            "worker_comparison": usage.comparison(e.all()),
+            "rag_usage": usage.rag_report(e, e.all()),
             "supervision": supervision.status(e),
             "worker_limits": readings.get("codex_worker"),
             "codex_limits": readings.get("codex", {"at": 0, "windows": []}),

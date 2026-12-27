@@ -8,13 +8,13 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from worker import center, strata
+from worker import center, strata, supervision
 from worker import strata_mode as sm
 
 from .test_providers import Fake
-from .test_strata import grant
+from .test_strata import DUMMY, answer, grant
 from .test_system import e as e  # noqa: PLC0414
-from .test_system import run, submit
+from .test_system import job, run, submit
 
 
 def status(**kw):
@@ -134,8 +134,10 @@ async def test_passive_states_do_not_wake_or_reassign(e):
         for sample, reason in [
             (status(game=True), "STEAM"),
             (status(mode="gaming", manual=True), "GAMING"),
-            (status(mode="standby", loaded=False), "STANDBY"),
-            (status(mode="standby", loaded=False, auto=True), "AUTO_SLEEP"),
+            (status(mode="standby", loaded=True), "UNREADY"),
+            (status(mode="standby", loaded=False, auto=True), "PROFILE_UNSUPPORTED"),
+            (status(mode="standby", loaded=False, active=None), "node_busy"),
+            (status(mode="standby", loaded=False, service="inactive"), "UNREADY"),
             (status(mode="transition"), "TRANSITION"),
             (status(context=65536), "PROFILE_UNSUPPORTED"),
             (status(mode="offline"), "OFFLINE"),
@@ -143,7 +145,9 @@ async def test_passive_states_do_not_wake_or_reassign(e):
         ]:
             cmd.return_value = sample
             await node.poll(True)
-            assert await a.inspect(e.cfg) == reason
+            assert await a.inspect(e.cfg) == (
+                "BUSY" if reason == "node_busy" else reason
+            )
             assert e.providers.choose(t) == (None, reason)
             assert not e.providers.usable(a)
             await strata.reconcile(e, a)
@@ -332,6 +336,7 @@ async def test_synthetic_mode_sequence(e):
                 loaded=action in ("ai", "auto"),
                 manual=action == "gaming",
                 auto=action == "auto",
+                profile="auto-32.json" if action == "auto" else "compact-32.json",
             )
         return frames
 
@@ -343,3 +348,365 @@ async def test_synthetic_mode_sequence(e):
             await node.running
             assert node.op["state"] == "COMPLETED"
     assert switches == sequence and node.adapter.client.inspect.await_count == 3
+
+
+def cold(auto=False):
+    return sm.projected(
+        status(
+            mode="standby",
+            loaded=False,
+            auto=auto,
+            profile="auto-32.json" if auto else "compact-32.json",
+        )
+    )
+
+
+class Inference:
+    def __init__(self, node, auto=False):
+        self.node = node
+        self.frame = cold(auto)
+        self.live = {"queued": 0, "state": "unloaded"}
+        self.posts = 0
+        self.endpoints = []
+        self.code = 200
+        self.before_post = None
+        node.adapter.client = strata.Client(
+            DUMMY, transport=httpx.MockTransport(self.http)
+        )
+
+    async def command(self, action):
+        assert action == "status"
+        return dict(self.frame)
+
+    def http(self, request):
+        path = request.url.path
+        self.endpoints.append(path)
+        if path == strata.CHAT:
+            self.posts += 1
+            assert request.method == "POST"
+            assert json.loads(request.content)["messages"][-1]["role"] == "user"
+            if self.code != 200:
+                return httpx.Response(self.code, headers={"retry-after": "0"})
+            self.frame.update(mode="ai", loaded=True)
+            self.live["state"] = "idle"
+            return httpx.Response(200, json=answer())
+        assert request.method == "GET"
+        if path == "/health":
+            return httpx.Response(
+                200,
+                json={
+                    "loaded": self.frame["loaded"],
+                    "api_key": True,
+                    "model": strata.MODEL,
+                    "max_context": 32768,
+                    "images": False,
+                    "status": "ok",
+                },
+            )
+        if path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": strata.MODEL}]})
+        if path == "/v1/status":
+            return httpx.Response(200, json={"loaded": self.frame["loaded"]})
+        assert path == "/metrics"
+        if self.before_post:
+            self.before_post()
+        return httpx.Response(200, json={"live": self.live})
+
+
+@run
+async def test_real_job_only_wakes_sleeping_strata(e):
+    e.register(e.cwd, "demo")
+    node = make(e)
+    a = node.adapter
+    for auto in (False, True):
+        peer = Inference(node, auto)
+        with patch.object(sm, "command", side_effect=peer.command):
+            await strata.refresh(e, force=True)
+            assert node.reason() == ("AUTO_SLEEP" if auto else "STANDBY")
+            assert a.probe(e.cfg) == "ON_DEMAND"
+            assert not e.providers.usable(a)
+            assert supervision.local_state(e, "demo") == "AVAILABLE"
+            assert peer.endpoints == ["/health", "/v1/models", "/v1/status", "/metrics"]
+            assert peer.posts == 0
+            with pytest.raises(sm.Failure, match="mode_blocked"):
+                await a.invoke(
+                    e.cfg, None, "rank", None, None, guard=lambda: None, ranking=True
+                )
+            with pytest.raises(sm.Failure, match="mode_blocked"):
+                await a.client.request(strata.CHAT, {})
+            assert not peer.posts
+            if not auto:
+                e.providers.save("pool/strata", state="HALF_OPEN", reason="network")
+            request = job(
+                provider="auto" if auto else "strata",
+                kind="analyze",
+                role="researcher",
+                paths=["app.py"],
+                complexity="small",
+            )
+            task = e.submit(request, allow_local_routing=True)
+            await e.live[task["task_id"]]
+            result = e.task(task["task_id"])
+            assert result["status"] == "COMPLETED" and result["owner"] == "strata", (
+                result["reason"]
+            )
+            assert result["local_only"] and not result.get("approval")
+            assert peer.posts == 1 and e.providers.pool(a)["state"] == "CLOSED"
+            assert a.client.guard is None and a.client.cold_profile is None
+            await strata.refresh(e, force=True)
+            assert a.probe(e.cfg) == "CONFIGURED"
+            assert peer.posts == 1
+
+
+@run
+async def test_cold_preflight_rechecks_and_never_blindly_repeats(e):
+    node = make(e)
+    a = node.adapter
+    for change in (
+        {"game": True},
+        {"manual": True},
+        {"mode": "transition"},
+        {"active": 1},
+        {"queued": 1},
+        {"context": 65536},
+        {"profile": "auto-32.json", "auto": True},
+        {"service": "inactive"},
+    ):
+        peer = Inference(node)
+        peer.before_post = lambda change=change, peer=peer: peer.frame.update(change)
+        with (
+            patch.object(sm, "command", side_effect=peer.command),
+            pytest.raises(sm.Failure, match="mode_blocked"),
+        ):
+            await a.invoke(e.cfg, None, "task", None, None, guard=lambda: None)
+        assert not peer.posts
+    for metrics in (
+        {},
+        {"state": "unloaded", "queued": True},
+        {"state": "unloaded", "queued": 1},
+        {"state": "loading", "queued": 0},
+    ):
+        peer = Inference(node)
+        peer.live = metrics
+        with (
+            patch.object(sm, "command", side_effect=peer.command),
+            pytest.raises(sm.Failure, match="mode_blocked"),
+        ):
+            await a.invoke(e.cfg, None, "task", None, None, guard=lambda: None)
+        assert not peer.posts
+    peer = Inference(node)
+    peer.code = 503
+    with (
+        patch.object(sm, "command", side_effect=peer.command),
+        pytest.raises(sm.Failure, match="network"),
+    ):
+        await a.invoke(e.cfg, None, "task", None, None, guard=lambda: None)
+    assert peer.posts == 1
+    assert a.client.guard is None and a.client.cold_profile is None
+
+
+@run
+async def test_quarantine_recovery_does_not_generate_or_replay(e):
+    node = make(e)
+    a = node.adapter
+    peer = Inference(node)
+    e.providers.quarantine_strata()
+    with patch.object(sm, "command", side_effect=peer.command):
+        await node.poll(True)
+        peer.live["queued"] = 1
+        await strata.reconcile(e, a)
+        assert e.providers.pool(a)["state"] == "OPEN"
+        peer.live["queued"] = 0
+        await strata.reconcile(e, a)
+        assert e.providers.pool(a)["state"] == "CLOSED" and peer.posts == 0
+        assert e.providers.choose({"reason": "uncertain", "provider": "strata"}) == (
+            None,
+            "uncertain",
+        )
+
+
+@run
+async def test_snapshot_and_guard_races(e):
+    node = make(e)
+    a = node.adapter
+    peer = Inference(node)
+    peer.frame = status()
+    peer.live = {"state": "idle", "queued": 0}
+
+    def switch():
+        peer.frame = cold()
+        node.status = dict(peer.frame)
+
+    peer.before_post = switch
+    with (
+        patch.object(sm, "command", side_effect=peer.command),
+        pytest.raises(sm.Failure, match="mode_blocked"),
+    ):
+        await a.invoke(e.cfg, None, "task", None, None, guard=lambda: None)
+    assert peer.posts == 0
+    peer = Inference(node)
+
+    def cancel():
+        if a.client.cold_profile is None and a.client.guard is not None:
+            raise asyncio.CancelledError
+
+    with (
+        patch.object(sm, "command", side_effect=peer.command),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await a.invoke(e.cfg, None, "task", None, None, guard=cancel)
+    assert not peer.posts and not a.client.guard
+    node.blocked = True
+    with (
+        patch.object(sm, "command", side_effect=peer.command),
+        pytest.raises(sm.Failure, match="mode_blocked"),
+    ):
+        await a.invoke(e.cfg, None, "task", None, None, guard=lambda: None)
+    assert not peer.posts
+
+
+@run
+async def test_unload_control_independent_of_inference_profile(e):
+    node = make(e)
+    frame = cold(True)
+    frame.update(profile="auto-64.json", context=65536)
+    with patch.object(sm, "command", return_value=frame):
+        await node.verify("standby")
+    assert node.admission() == "PROFILE_UNSUPPORTED"
+
+
+@run
+async def test_consultation_cold_ipc(e):
+    import os
+    from contextlib import chdir
+    from pathlib import Path
+
+    from worker import ipc
+
+    e.daemon = True
+    e.register(e.cwd, "demo")
+    node = make(e)
+    a = node.adapter
+    sock = Path.home() / ".cache/codex-tmp" / f"consult-{os.getpid()}.sock"
+    marker = "not-persisted-unique-test"
+    data = {"question": marker, "evidence": "selected excerpt"}
+    with chdir(e.cwd), patch.object(ipc, "address", return_value=sock):
+        async with await ipc.listen(e, sock, reload=False):
+            for auto in (False, True):
+                peer = Inference(node, auto)
+                a.last_preflight = 0
+                a.checked = 0
+                with patch.object(sm, "command", side_effect=peer.command):
+                    res = await ipc.call("strata_advice", data)
+                    assert res["status"] == "ok" and peer.posts == 1
+                    assert not e.all() and marker not in json.dumps(e.events())
+                    assert not a.lock.locked()
+            for extra in (
+                {"project": "other"},
+                {"tools": []},
+                {"evidence": "token=fake-secret-value"},
+            ):
+                with pytest.raises(ValueError):
+                    await ipc.call("strata_advice", data | extra)
+            e.providers.save("provider/strata", paused=True)
+            with pytest.raises(ValueError):
+                await ipc.call("strata_advice", data)
+            assert peer.posts == 1
+            e.providers.save("provider/strata", paused=False)
+            with chdir(e.cwd.parent), pytest.raises(ValueError):
+                await ipc.call("strata_advice", data)
+
+
+@run
+async def test_consultation_guard_and_single_post(e):
+    e.register(e.cwd, "demo")
+    node = make(e)
+    a = node.adapter
+    for reason in ("game", "blocked", "disconnected", "uncertain", "paused"):
+        e.providers.save("provider/strata", paused=False)
+        e.providers.save("pool/strata", state="CLOSED", reason="", next=0)
+        node.blocked = False
+        peer = Inference(node)
+        state = {"connected": True}
+        with patch.object(sm, "command", side_effect=peer.command):
+            await strata.refresh(e, force=True)
+
+            def change_state(reason=reason, peer=peer, state=state):
+                if reason == "game":
+                    peer.frame.update(game=True)
+                if reason == "blocked":
+                    node.blocked = True
+                if reason == "disconnected":
+                    state["connected"] = False
+                if reason == "paused":
+                    e.providers.save("provider/strata", paused=True)
+
+            if reason == "uncertain":
+                peer.code = 503
+            peer.before_post = change_state
+            result = await strata.consult(
+                e, "demo", {"question": "test"}, lambda state=state: state["connected"]
+            )
+            assert result["status"] == "unavailable" and peer.posts == int(
+                reason == "uncertain"
+            )
+            assert not a.lock.locked() and a.client.guard is None
+
+
+@run
+async def test_consultation_breaker_and_drain(e):
+    from worker import provider_api
+
+    e.register(e.cwd, "demo")
+    a = grant(e)
+    a.client = AsyncMock()
+    a.client.inspect.return_value = {"state": "idle", "queued": 0}
+    for reason in ("auth", "rate_limit", "network"):
+        e.providers.save("pool/strata", state="CLOSED", reason="", next=0)
+        a.client.request.side_effect = sm.Failure(reason)
+        res = await strata.consult(e, "demo", {"question": "test"}, lambda: True)
+        assert res["status"] == "unavailable" and e.providers.pool(a)["state"] == "OPEN"
+        with pytest.raises(ValueError):
+            await strata.consult(e, "demo", {"question": "test"}, lambda: True)
+        assert a.consulting is None
+    e.providers.save("pool/strata", state="CLOSED", reason="", next=0)
+
+    async def hold(*args, **kw):
+        assert a.consulting == "demo"
+        with pytest.raises(ValueError, match="drain first"):
+            await provider_api.perform(
+                e, provider_api.Action(action="disable", provider="strata")
+            )
+        return answer()
+
+    a.client.request.side_effect = hold
+    assert (await strata.consult(e, "demo", {"question": "test"}, lambda: True))[
+        "status"
+    ] == "ok"
+    assert a.consulting is None
+
+
+@run
+async def test_grounded_admission_after_revision_await(e):
+    node = make(e)
+    a = node.adapter
+    for change in (
+        {"game": True},
+        {"queued": 1},
+        {"profile": "auto-32.json", "auto": True},
+        {"mode": "ai", "loaded": True},
+    ):
+        peer = Inference(node)
+
+        async def verify(change=change):
+            await asyncio.sleep(0)
+            node.status.update(change)
+
+        with (
+            patch.object(sm, "command", side_effect=peer.command),
+            pytest.raises(sm.Failure, match="mode_blocked"),
+        ):
+            await a.invoke(
+                e.cfg, None, "task", None, None, guard=lambda: None, before_send=verify
+            )
+        assert not peer.posts

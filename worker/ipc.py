@@ -27,6 +27,8 @@ async def call(method, args):
         if method in ("kimi_test", "kimi_takeover")
         else (55 if method == "kimi_wait" else 45)
     )
+    if method == "strata_advice":
+        limit = 125
     async with asyncio.timeout(limit):
         return await exchange(method, args)
 
@@ -129,6 +131,21 @@ async def listen(e, addr, reload=True):
                     ),
                     "queued": sum(t["status"] == "QUEUED" for t in e.all()),
                 }
+            elif method == "strata_advice":
+                from . import strata
+
+                pid = struct.unpack("3i", peer)[0]
+
+                def connected():
+                    return (
+                        not reader.at_eof()
+                        and Path(f"/proc/{pid}/cwd").resolve() == cwd
+                    )
+
+                require(connected(), "different client working directory")
+                project = current(e)
+                require(project, "unknown project")
+                result = await strata.consult(e, project, args, connected)
             elif method == "agent":
                 from . import provider_api, providers
 

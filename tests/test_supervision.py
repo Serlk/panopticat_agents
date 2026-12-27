@@ -1,7 +1,6 @@
 from unittest.mock import patch
 
 import pytest
-
 from worker import admin, center, cloud, profile_api, provider_api, trees
 from worker import supervision as sv
 from worker.engine import Engine
@@ -317,3 +316,65 @@ async def test_default_for_registered_link_requires_both_roots(e):
         denied.unlink()
         (linked / ".git").write_text("gitdir: ../outside\n")
         assert not cloud.policy(e, lid)
+
+
+@run
+async def test_automatic_report_review(e):
+    async def inspect(cfg, folder, prompt, sid, execute):
+        assert cfg._static_read and "Fix add" in prompt and "done" in prompt
+        assert "a-b" in (await execute({"tool": "read_file", "path": "app.py"}))["text"]
+        return "s", {"summary": "ISSUES — app.py subtracts rather than adding."}, 100
+
+    c, k = Fake("codex", inspect), Fake("kimi")
+    configure(e, c, k)
+    e.cfg.codex_supervision = True
+    e.daemon = True
+    t = await submit(
+        e, provider="kimi", kind="analyze", role="researcher", paths=["app.py"]
+    )
+    assert sv.eligibility(t) == "PENDING"
+    sv.tick(e)
+    a = e.all()[0]
+    assert a.get("advisory")
+    await e.live[a["task_id"]]
+    report = e.task(a["task_id"])
+    assert report["status"] == "COMPLETED", report.get("reason")
+    sv.tick(e)
+    sv.tick(e)
+    source = e.get(t["task_id"])
+    assert sv.rating(source) == -1 and center.view(source)["assessment"] == "CODEX"
+    assert not source.get("approval") and len(e.all()) == 2 and len(c.calls) == 1
+    assert sv.rating(dict(source, summary="replacement")) is None
+    assert sv.eligibility(dict(source, local_only=True)) == "LOCAL"
+    assert sv.eligibility(dict(source, owner="codex")) == "SELF"
+    assert (
+        sv.eligibility(
+            dict(source, attempts=[{"provider": "codex"}] + source["attempts"])
+        )
+        == "SELF"
+    )
+    assert sv.eligibility(dict(source, depends_on=["foreign"])) == "UNSUPPORTED"
+
+
+@run
+async def test_no_read_no_rating(e):
+    async def fake(*args):
+        return "s", {"summary": "USEFUL app.py answers all the criteria."}, 100
+
+    c, k = Fake("codex", fake), Fake("kimi", fake)
+    configure(e, c, k)
+    e.daemon = e.cfg.codex_supervision = True
+    t = await submit(
+        e, provider="kimi", kind="research", role="researcher", paths=["app.py"]
+    )
+    e.cfg.allowed_projects["demo"].providers = ["kimi"]
+    sv.tick(e)
+    assert len(e.all()) == 1
+    e.cfg.allowed_projects["demo"].providers = ["kimi", "codex"]
+    sv.tick(e)
+    a = e.all()[0]
+    await e.live[a["task_id"]]
+    sv.tick(e)
+    assert e.get(a["task_id"])["status"] == "FAILED"
+    assert sv.rating(e.get(t["task_id"])) is None
+    assert len(c.calls) == 1 and len(e.all()) == 2

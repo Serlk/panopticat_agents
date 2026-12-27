@@ -11,6 +11,7 @@ from typing import Literal
 from pydantic import Field
 
 from . import (
+    briefing,
     cloud,
     context,
     inspection,
@@ -942,7 +943,7 @@ class Engine(Store):
             cfg._discard_workspace_changes = drafting or readonly or cfg._proposal
             profile = t.get("profile", {})
             cfg._static_read = bool(t.get("static_read"))
-            async with asyncio.timeout(cfg.task_timeout):
+            async with asyncio.timeout(cfg.task_timeout) as execution_timer:
                 if t.get("order_digest"):
                     cfg._titles_only = True
                     a, files = {}, {}
@@ -992,7 +993,13 @@ class Engine(Store):
                         "static_read": cfg._static_read,
                     }
                     if cfg._static_read:
-                        reader = inspection.Reader(t, files, skill_text)
+                        reader_task = t
+                        if (t.get("advisory") or {}).get("analysis"):
+                            digest = trees.digest(files)
+                            reader_task = dict(
+                                t, base_hash=digest, result_revision=digest
+                            )
+                        reader = inspection.Reader(reader_task, files, skill_text)
                     else:
                         require(
                             sum(len(text.encode()) for text in skill_text.values())
@@ -1000,6 +1007,8 @@ class Engine(Store):
                             "skill budget",
                         )
                         attempt["inspection"]["prompt_skills"] = list(skill_text)
+
+                seen_reads = set()
 
                 async def command(cmd):
                     nonlocal files, meta
@@ -1015,6 +1024,22 @@ class Engine(Store):
                         and self.providers.data_allowed(t, t["owner"]),
                         "profile changed",
                     )
+                    attempt = t["attempts"][-1]
+                    if "rag" in attempt:
+                        attempt["rag"]["tool_calls"] = (
+                            attempt["rag"].get("tool_calls", 0) + 1
+                        )
+                        if (
+                            cfg._static_read
+                            and isinstance(cmd, dict)
+                            and cmd.get("tool") == "read_file"
+                        ):
+                            request = (cmd.get("path"), cmd.get("offset", 0))
+                            if request in seen_reads:
+                                attempt["rag"]["repeated_pages"] = (
+                                    attempt["rag"].get("repeated_pages", 0) + 1
+                                )
+                            seen_reads.add(request)
                     if cfg._static_read:
                         require(reader is not None, "static scope mismatch")
                         result = reader.read(cmd)
@@ -1211,6 +1236,14 @@ class Engine(Store):
                     )
                 if cfg._titles_only:
                     prompt = order_fallback.prompt(self, t)
+                prompt = await briefing.augment(
+                    self,
+                    t,
+                    cfg,
+                    files,
+                    prompt,
+                    execution_timer.when() - asyncio.get_running_loop().time(),
+                )
                 t["attempts"][-1]["input_bytes"] = len(prompt.encode())
                 t["input_bytes"] += len(prompt.encode())
                 require(
@@ -1319,7 +1352,12 @@ class Engine(Store):
                     t["changed"] = trees.changed(a, files)[:100]
                     self.checkpoint(t, files)
                     self.emit("FILE_CHANGED", t, payload={"count": len(names)})
-                if t.get("advisory") and (
+                if (t.get("advisory") or {}).get("analysis"):
+                    t["analysis_verdict"] = supervision.verdict(t)
+                    if not t["analysis_verdict"]:
+                        self.fallback(t, "review_incomplete")
+                        return
+                elif t.get("advisory") and (
                     not t.get("artifact_count")
                     or t["summary"].upper().startswith("INCOMPLETE")
                 ):
@@ -1548,6 +1586,52 @@ class Engine(Store):
                 self.save(t)
                 return {**entry, "untrusted_output": log[:1000]}
 
+    def _retry_read(self, t, notes):
+        """One explicit local retry on the same immutable read index, under task lock."""
+        i = t["task_id"]
+        attempts = t.get("attempts", [])
+        require(
+            t.get("reason") == "incomplete"
+            and t.get("owner") == "unassigned"
+            and t.get("previous_owner") == "strata"
+            and t.get("provider") == "strata"
+            and t.get("local_only")
+            and t.get("read_index")
+            and t.get("shared_scope")
+            and t["kind"] in ("analyze", "research")
+            and t["phase"] == t["kind"]
+            and not t.get("triage")
+            and not t.get("read_retry")
+            and attempts
+            and attempts[-1].get("reason") == "INCOMPLETE"
+            and attempts[-1].get("end")
+            and attempts[-1].get("failed")
+            and attempts[-1]["provider"] == "strata"
+            and i not in self.live
+            and self.providers.stopped(t)
+            and t.get("base_hash")
+            and t["base_hash"] == t.get("result_revision")
+            and not t.get("approval")
+            and not t.get("tested")
+            and not self.archived(t["project"])
+            and not self.options()["paused"]
+            and not routing.changed(self, t)
+            and self.providers.data_allowed(t, "strata"),
+            "not resumable",
+        )
+        self.data(t)
+        require(
+            strata_access.revision(self.task_project(t))
+            == (t["base_revision"], t["branch"]),
+            "base changed",
+        )
+        t.update(read_retry="pending", reason="retry_incomplete", feedback=notes)
+        require(self.providers.choose(t)[0] == "strata", "Strata not ready")
+        move(t, "QUEUED", "explicit retry after incomplete read")
+        self.save(t)
+        self.start(i)
+        return compact(t)
+
     def feedback(self, i, notes, plan=False, resume=False):
         with self.lock(i):
             t = self.task(i)
@@ -1556,13 +1640,15 @@ class Engine(Store):
                 "one advisory per revision",
             )
             require(
+                0 < len(notes) <= 4096 and clean(notes, 4096) == notes, "bad feedback"
+            )
+            if resume and not plan and t["status"] == providers.WAIT:
+                return self._retry_read(t, notes)
+            require(
                 t["owner"] in self.providers.adapters
                 and t["status"]
                 in ({"COMPLETED", "REVIEW_PENDING"} if resume else {"REVIEW_PENDING"}),
                 "not resumable",
-            )
-            require(
-                0 < len(notes) <= 4096 and clean(notes, 4096) == notes, "bad feedback"
             )
             require(
                 not plan or (t["phase"] == "plan" and t["kind"] == "task"),

@@ -1,6 +1,8 @@
 # Owner opt-in for every eligible registered Git root, including future discoveries.
 # Set to ["codex", "kimi"] to enable both subscription adapters.
 registered_cloud_providers = []
+# Automatic task context and structural indexing on authorized roots.
+agent_rag = true
 # Optional offline NPU classifier, see docs/LOCAL_ORDER.md
 local_order = false
 # Subscription only, approved projects only, no repository access.
