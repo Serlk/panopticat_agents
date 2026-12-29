@@ -1,0 +1,54 @@
+{
+  "baseline": {
+    "writer_ms": 120,
+    "timer_ms": 15,
+    "device": "synthetic",
+    "success": {
+      "outcome": "sqlite_busy",
+      "calls": 1,
+      "return_ms": 3002.92,
+      "tick_ms": 3018.26,
+      "after_retry": "ACTIVE"
+    },
+    "cancel": {
+      "outcome": "sqlite_busy",
+      "calls": 1,
+      "return_ms": 3001.61,
+      "tick_ms": 3016.93,
+      "after_retry": "ACTIVE"
+    },
+    "recovery": {
+      "outcome": "sqlite_busy",
+      "calls": 0,
+      "return_ms": 3001.73,
+      "tick_ms": 3017.01,
+      "after_retry": "VERIFYING"
+    }
+  },
+  "revised": {
+    "writer_ms": 120,
+    "timer_ms": 15,
+    "device": "synthetic",
+    "success": {
+      "outcome": "ack",
+      "calls": 1,
+      "return_ms": 1.24,
+      "tick_ms": 16.33,
+      "after_retry": "FREE"
+    },
+    "cancel": {
+      "outcome": "cancelled",
+      "calls": 1,
+      "return_ms": 0.31,
+      "tick_ms": 15.41,
+      "after_retry": "VERIFYING"
+    },
+    "recovery": {
+      "outcome": "reconciled",
+      "calls": 0,
+      "return_ms": 0.28,
+      "tick_ms": 15.41,
+      "after_retry": "FREE"
+    }
+  }
+}

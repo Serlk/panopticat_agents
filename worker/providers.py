@@ -3,8 +3,9 @@
 import json
 import random
 import time
+import uuid
 
-from . import adapters, context, limits, profiles, script_drafts
+from . import adapters, context, delivery, limits, profiles, script_drafts
 from .events import public
 from .policy import require
 from .store import move
@@ -21,6 +22,7 @@ ERRORS = {
     "tool": "TOOL_UNAVAILABLE",
     "capability": "CAPABILITY_UNSUPPORTED",
     "network": "NETWORK_ERROR",
+    "lease_storage": "LEASE_STORAGE_BUSY",
     "sandbox": "SECURITY_BLOCKED",
     "timeout": "PROVIDER_UNAVAILABLE",
     "invalid_reply": "PROVIDER_UNAVAILABLE",
@@ -61,18 +63,37 @@ def checkpoint(t):
         "skills": list(context.selection(p, t.get("owner"))),
         "knowledge": p.get("knowledge", []),
         "execution_history": [
-            {k: v for k, v in row.items() if k != "inspection"}
+            {
+                k: v
+                for k, v in row.items()
+                if k
+                not in {
+                    "inspection",
+                    "skills_v1",
+                    "delivery",
+                    "assignment_event",
+                    "kimi_diagnostic",
+                    "environment_schema",
+                    "execution_env",
+                    "read_environment",
+                    "request_model",
+                    "request_count",
+                }
+            }
             for row in t.get("attempts", [])
         ],
     }
 
 
 class Registry:
-    def __init__(self, e):
+    def __init__(self, e, *, existing=False):
         self.e = e
         self.adapters = adapters.installed()
+        if "strata" in self.adapters:
+            self.adapters["strata"].engine = e
+        if existing:
+            return
         e.db.executescript("""
-        CREATE TABLE IF NOT EXISTS provider_state(id TEXT PRIMARY KEY, body TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS dispatch_requests(project TEXT, request_id TEXT,task TEXT, signature TEXT, PRIMARY KEY(project,request_id));
         """)
 
@@ -105,12 +126,12 @@ class Registry:
             "paused": False,
             "draining": False,
             "priority": 0,
-            "limit": 1 if pid == "strata" else self.e.cfg.max_parallel_tasks,
+            "limit": 1 if pid in ("strata", "p100") else self.e.cfg.max_parallel_tasks,
         } | self.read("provider/" + pid)
 
     def pool(self, a):
         if a.pool == "kimi":
-            return self.e.availability()
+            return self.e.availability(persist=False)
         b = {
             "state": "CLOSED",
             "reason": "",
@@ -120,7 +141,6 @@ class Registry:
         } | self.read("pool/" + a.pool)
         if b["state"] == "OPEN" and 0 < b["next"] <= time.time():
             b.update(state="HALF_OPEN")
-            self.save("pool/" + a.pool, **b)
         return b
 
     def quota(self, a):
@@ -142,7 +162,15 @@ class Registry:
 
     def usable(self, a, *, on_demand=False):
         settings = self.options(a.id)
-        b = self.pool(a)
+        return self._eligible(a, settings, self.pool(a), on_demand)
+
+    def strata_snapshot_ready(self):
+        """Read cached Strata health without advancing its circuit breaker."""
+        a = self.adapters["strata"]
+        pool = {"state": "CLOSED", "probe": ""} | self.read("pool/" + a.pool)
+        return self._eligible(a, self.options(a.id), pool, True)
+
+    def _eligible(self, a, settings, b, on_demand, *, probe=True):
         return (
             a.supported
             and a.billing in {"local", "subscription"}
@@ -151,16 +179,23 @@ class Registry:
             and not settings["draining"]
             and b["state"] != "OPEN"
             and not b["probe"]
+            and not any(
+                attempt and attempt.refusal and attempt.refusal[0] == a.pool
+                for _, _, attempt in getattr(self.e, "unsent", {}).values()
+            )
             and self.quota(a)[0] != 0
-            and a.probe(self.e.cfg)
-            in (
-                ("CONFIGURED", "ON_DEMAND")
-                if on_demand and a.id == "strata"
-                else ("CONFIGURED",)
+            and (
+                not probe
+                or a.probe(self.e.cfg)
+                in (
+                    ("CONFIGURED", "ON_DEMAND")
+                    if on_demand and a.id == "strata"
+                    else ("CONFIGURED",)
+                )
             )
         )
 
-    def lead(self):
+    def lead(self, *, persist=True):
         admin = self.read("lead")
         pref = admin.get("preferred", "codex")
         prev = admin.get("active")
@@ -172,7 +207,7 @@ class Registry:
                     break
         else:
             pid = None
-        if prev != pid:
+        if persist and prev != pid:
             self.save("lead", active=pid)
             self.e.emit(
                 "LEAD_CHANGED",
@@ -182,27 +217,53 @@ class Registry:
         return pid
 
     def stopped(self, t):
+        from . import strata_lease
+
+        if (row := strata_lease.current(self.e)) and row["task"] == t["task_id"]:
+            return False
         return not self.e.db.execute(
             "SELECT 1 FROM units WHERE task=?", (t["task_id"],)
         ).fetchone()
 
     def quarantine_strata(self):
-        self.save("pool/strata", state="OPEN", reason="uncertain", probe="", next=0)
+        # Two successive quarantines can have identical public fields. A
+        # monitor may acknowledge only the one observed before its GETs.
+        self.save(
+            "pool/strata",
+            state="OPEN",
+            reason="uncertain",
+            probe="",
+            next=0,
+            recovery_id=uuid.uuid4().hex,
+        )
 
     def release_probe(self, pool, task):
         if pool == "kimi":
             self.e.db.execute("UPDATE breaker SET probe='' WHERE probe=?", (task,))
         elif pool and self.read("pool/" + pool).get("probe") == task:
-            self.save("pool/" + pool, probe="")
+            self.e.db.execute(
+                """UPDATE provider_state SET body=json_set(body,'$.probe','')
+                   WHERE id=? AND json_extract(body,'$.probe')=?""",
+                ("pool/" + pool, task),
+            )
 
     def reconcile_probes(self):
         for pool in {a.pool for a in self.adapters.values()}:
             state = (
-                self.e.availability() if pool == "kimi" else self.read("pool/" + pool)
+                self.e.availability(persist=False)
+                if pool == "kimi"
+                else self.read("pool/" + pool)
             )
             i = state.get("probe")
-            if i and i not in self.e.live and self.stopped({"task_id": i}):
-                self.release_probe(pool, i)
+            if i and i not in self.e.live:
+                # A peer may have committed RUNNING but not registered its first unit.
+                try:
+                    with self.e.lock(i):
+                        if self.stopped({"task_id": i}):
+                            self.release_probe(pool, i)
+                except ValueError as exc:
+                    if str(exc) != "busy":
+                        raise
 
     def data_allowed(self, t, key, *, client=False):
         pid = t["project"]
@@ -256,10 +317,22 @@ class Registry:
         except (ValueError, KeyError, OSError):
             return False
 
-    def choose(self, t):
+    def choose(self, t, *, observation=None):
+        if observation is not None:
+            observation.clear()
+        if t.get("provider") == "p100":
+            return None, "capability"
+        from .strata_profiles import QWEN
+
         if (
-            t.get("reason")
-            in {"uncertain", "context", "tool", "incomplete", "invalid_reply"}
+            t.get("provider") == "strata"
+            and t.get("strata_model", QWEN) != self.e.cfg.strata.model
+        ):
+            return None, "profile_changed"
+        if delivery.ambiguous(t):
+            return None, "uncertain"
+        if (
+            t.get("reason") in {"context", "tool", "incomplete", "invalid_reply"}
             and t.get("provider") == "strata"
         ):
             return None, t["reason"]
@@ -267,6 +340,10 @@ class Registry:
             t.get("provider") == "strata"
             and self.read("pool/strata").get("reason") == "uncertain"
         ):
+            return None, "node_draining"
+        from . import strata_lease
+
+        if t.get("provider") == "strata" and strata_lease.blocked(self.e):
             return None, "node_draining"
         if not self.stopped(t):
             return None, "worker_stop_unconfirmed"
@@ -289,7 +366,22 @@ class Registry:
             "dependency",
         ):
             return None, profile["reason"]
-        allowed = set(e.task_project(t).providers) - set(t.get("exhausted", []))
+        access = e.task_project(t)
+        from . import routing_scope, supervision
+
+        scope = routing_scope.for_task(e, t, access)
+        # Do not silently execute an automatic choice frozen under a different grant.
+        chains = self.read("chains")
+        use_profile = role not in chains
+        if not scope and use_profile and profile["reason"] == "recent_failures":
+            if t.get("provider", "auto") == "auto":
+                return None, "profile_changed"
+            # An explicit preference is independent of historical failures.
+            # Do not reuse the obsolete profile order for its fallback either.
+            use_profile = False
+        if not scope and (t.get("automatic_local") or t.get("advisory")):
+            return None, "profile_changed"
+        allowed = set(access.providers) - set(t.get("exhausted", []))
         if t.get("provider") == "strata":
             allowed.intersection_update({"codex"})
             if self.strata_allowed(pid, shared=t.get("shared_scope", False)):
@@ -299,7 +391,9 @@ class Registry:
         if t.get("order_digest"):
             from . import order_fallback
 
-            if t.get("attempts") or not order_fallback.allowed(e, pid):
+            if t.get("attempts") or not order_fallback.allowed(
+                e, pid, t["order_digest"]
+            ):
                 return None, "metadata_unavailable"
             allowed.intersection_update({"codex"})
         if t.get("advisory"):
@@ -325,7 +419,7 @@ class Registry:
                 for k in allowed
                 if k in self.adapters and self.adapters[k].billing == "local"
             }
-        chain = self.read("chains").get(role, list(self.adapters))
+        chain = chains.get(role, list(self.adapters))
         allowed.intersection_update(chain)
         local = p.role_providers.get(role)
         if local is not None:
@@ -333,8 +427,8 @@ class Registry:
         preferred = t.get("provider", "auto")
         order = [preferred, *p.preferred_providers, *(local or [])]
         if role == "lead":
-            order.append(self.lead())
-        if role not in self.read("chains"):
+            order.append(self.lead(persist=False))
+        if use_profile:
             order.append(profile["agent"])
         order.extend(chain)
         needs = {
@@ -345,7 +439,19 @@ class Registry:
         }
         if t["kind"] == "task":
             needs.add("script_draft" if script_drafts.valid(t) else "edit")
-        jobs = e.all()
+        owners = allowed.intersection(self.adapters)
+        jobs = e.provider_jobs(
+            pid,
+            category=profile["category"],
+            owners=owners,
+            adaptive=bool(scope)
+            and len(owners) >= 2
+            and supervision.automatic(e, t, p),
+            scope=scope,
+        )
+        # RUNNING is deliberately global. Only evidence of the current
+        # project and its exact access mode can affect penalties and scores.
+        history = [j for j in jobs if scope and scope.matches(j, reviews=True)]
         reason = "review_limit" if t.get("exhausted") else "project_policy"
         candidates = []
         for key in dict.fromkeys(order):
@@ -374,6 +480,9 @@ class Registry:
             if t.get("static_read") and key not in ("codex", "kimi"):
                 reason = "CAPABILITY_UNSUPPORTED"
                 continue
+            if key in profile.get("skill_blocks", {}):
+                reason = "skill_policy"
+                continue
             if (
                 not set(profile.get("required_skills", ()))
                 <= context.selection(profile, key).keys()
@@ -386,8 +495,6 @@ class Registry:
             if not self.usable(a, on_demand=can_wake(t)):
                 reason = self.pool(a)["reason"] or "provider_unavailable"
                 if key == "strata":
-                    from . import supervision
-
                     reason = supervision.local_state(
                         e, pid, shared=t.get("shared_scope", False)
                     )
@@ -430,8 +537,9 @@ class Registry:
                 continue
             recent = [
                 j
-                for j in jobs
-                if j["project"] == pid
+                for j in history
+                if scope.matches(j)
+                and j["project"] == pid
                 and j["owner"] == key
                 and j.get("category") == profile["category"]
             ][:10]
@@ -452,22 +560,30 @@ class Registry:
             )
         if not candidates:
             return None, reason
-        from . import supervision
-
-        adjusted = supervision.adjust(e, t, p, jobs, candidates)
+        adjusted = scope and supervision.adjust(
+            e, t, p, history, candidates, observation=observation
+        )
         if adjusted:
             return adjusted
         score, pick = min(candidates)
         return pick, f"{role} · {pick} · eligible {len(candidates)} · rank {score:g}"
 
-    def begin(self, t, pid, why):
+    def begin(self, t, pid, why, model, *, observation=None):
+        from . import attempt_environment, briefing
+
         a = self.adapters[pid]
         i = t["task_id"]
-        require(self.stopped(t) and self.usable(a, on_demand=can_wake(t)), "busy")
+        require(self.e.db.in_transaction, "writer required")
+        pool = self.pool(a)
+        require(
+            self.stopped(t)
+            and self._eligible(a, self.options(pid), pool, can_wake(t), probe=False),
+            "busy",
+        )
         if a.pool == "kimi":
-            require(self.e.permit(i), "busy")
-        elif self.pool(a)["state"] == "HALF_OPEN":
-            self.save("pool/" + a.pool, probe=i)
+            require(self.e.permit_locked(i), "busy")
+        elif pool["state"] == "HALF_OPEN":
+            self.save("pool/" + a.pool, state="HALF_OPEN", probe=i)
         if pid == "strata" and t.get("read_retry") == "pending":
             t["read_retry"] = "started"
         prev = t.pop("previous_owner", t["owner"])
@@ -476,15 +592,56 @@ class Registry:
         t.update(
             owner=pid,
             pool=a.pool,
-            model=next(iter(a.models(self.e.cfg)), "UNKNOWN"),
+            model=model,
             reason=why,
         )
         t.setdefault("attempts", []).append(
-            {"provider": pid, "at": time.time(), "reason": why}
+            {
+                "provider": pid,
+                "at": time.time(),
+                "reason": why,
+                "environment_schema": attempt_environment.SCHEMA,
+                "delivery": "PREPARED",
+                "assigned_model": t["model"],
+                "assigned_base": t.get("base_revision"),
+                # Freeze eligibility before retrieval or a transport failure.
+                "rag_assigned": self.e.cfg.agent_rag if briefing.eligible(t) else None,
+                "profile_version": (t.get("profile") or {}).get("version"),
+            }
         )
+        mark = {}
+        if pid in ("codex", "kimi"):
+            mark = {"assignment": delivery.assignment(t, len(t["attempts"]))}
         if prev not in ("unassigned", pid):
-            self.e.emit("FALLBACK_ACTIVATED", t, payload={"from": prev, "to": pid})
-        self.e.emit("PROVIDER_ASSIGNED", t, payload={"provider": pid, "reason": why})
+            self.e.emit(
+                "FALLBACK_ACTIVATED",
+                t,
+                payload={
+                    "from": prev,
+                    "to": pid,
+                    "replay": {"attempt": len(t["attempts"]), **mark},
+                },
+            )
+        if (
+            mark
+            and len(t["attempts"]) == 1
+            and observation
+            and observation.get("actual") == pid
+        ):
+            mark["route"] = observation
+        assignment = self.e.emit(
+            "PROVIDER_ASSIGNED",
+            t,
+            payload={
+                "provider": pid,
+                "reason": why,
+                "attempt": len(t["attempts"]),
+                "replay": delivery.evidence(t, "PREPARED") | mark,
+            },
+        )
+        if pid == "strata" or mark:
+            require(assignment, "missing assignment event")
+            t["attempts"][-1]["assignment_event"] = assignment
 
     def finish(self, t, error=None):
         a = self.adapters[t["owner"]]
@@ -494,7 +651,10 @@ class Registry:
         if not error:
             self.save("provider/" + a.id, last_success=time.time())
             if a.pool == "kimi":
-                self.e.recovered(t["task_id"])
+                if self.e.db.in_transaction:
+                    self.e.recovered_locked(t["task_id"])
+                else:
+                    self.e.recovered(t["task_id"])
             elif b["probe"] == t["task_id"]:
                 self.save(
                     "pool/" + a.pool,
@@ -514,6 +674,13 @@ class Registry:
         self.record_failure(a, error, t)
 
     def record_failure(self, a, error, t=None):
+        from .strata_lease import Unconfirmed
+
+        # A separate controller may already have verified this generation.
+        # Only the durable SENDING -> VERIFYING transition owns quarantine.
+        if a.id == "strata" and isinstance(error, Unconfirmed):
+            self.save("provider/strata", last_failure=time.time())
+            return
         b = self.pool(a)
         self.save("provider/" + a.id, last_failure=time.time())
         if a.id == "strata" and error.reason == "uncertain":
@@ -527,7 +694,10 @@ class Registry:
             # One invalid response must not block other projects on this node.
             return
         elif a.pool == "kimi":
-            self.e.trip(error)
+            if self.e.db.in_transaction:
+                self.e.trip_locked(error)
+            else:
+                self.e.trip(error)
         elif b["state"] != "OPEN":
             cfg = self.e.cfg
             delay = (
@@ -557,9 +727,14 @@ class Registry:
         )
         if error.reason == "quota":
             self.e.emit("QUOTA_EXCEEDED", t)
-        self.lead()
+        # Health probes may access the filesystem. The monitor updates lead
+        # after a transactional failure has committed.
+        if not self.e.db.in_transaction:
+            self.lead()
 
     def waiting(self, t, why):
+        if why == "uncertain" and t.get("attempts"):
+            t["attempts"][-1]["delivery"] = "UNKNOWN"
         if t.get("order_digest") and (why != "capacity" or t.get("attempts")):
             if t.get("attempts") and not t["attempts"][-1].get("end"):
                 t["attempts"][-1].update(end=time.time(), failed=True, reason=why)
@@ -584,10 +759,13 @@ class Registry:
     def tick(self):
         e = self.e
         self.lead()
-        jobs = e.all()
+        jobs = e.provider_watch()
+        from . import strata_lease
+
         for pid in self.adapters:
             if (
                 self.options(pid)["draining"]
+                and not (pid == "strata" and strata_lease.blocked(e))
                 and not getattr(self.adapters[pid], "consulting", None)
                 and not any(
                     t["owner"] == pid and t["status"] == "RUNNING" for t in jobs
@@ -623,6 +801,15 @@ class Registry:
                 continue
 
     def check_reviewer(self, t, reviewer):
+        self.check_review_policy(t, reviewer)
+        if reviewer != "human":
+            a = self.adapters[reviewer]
+            require(
+                self.pool(a)["state"] == "CLOSED" and self.quota(a)[0] != 0,
+                "independent reviewer required",
+            )
+
+    def check_review_policy(self, t, reviewer):
         require(self.stopped(t), "active process")
         if reviewer == "human":
             return
@@ -637,9 +824,7 @@ class Registry:
             and a.billing in ("local", "subscription")
             and "review" in a.capabilities
             and self.options(reviewer)["enabled"]
-            and not self.options(reviewer)["paused"]
-            and self.pool(a)["state"] == "CLOSED"
-            and self.quota(a)[0] != 0,
+            and not self.options(reviewer)["paused"],
             "independent reviewer required",
         )
         require(
@@ -649,22 +834,4 @@ class Registry:
             and reviewer not in p.forbidden_providers
             and (p.allowed_providers is None or reviewer in p.allowed_providers),
             "reviewer not permitted",
-        )
-
-    def valid(self, t, d, rev):
-        if not d:
-            return False
-        try:
-            self.check_reviewer(t, d["reviewer"])
-        except (ValueError, KeyError):
-            return False
-        return (
-            d["result"] == rev
-            and d["base"] == t["base_revision"]
-            and d["task"] == t["task_id"]
-            and d["branch"] == t["branch"]
-            and d["repository"] == t.get("repository_id")
-            and d["test_at"] == t["tests"][-1]["at"]
-            and t["tests"][-1]["exit"] == 0
-            and d["authors"] == sorted(t.get("authors", []))
         )

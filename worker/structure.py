@@ -56,7 +56,7 @@ def suitable(path, exclude, game):
     )
 
 
-def parse(documents):
+def parse(documents, *, review=False):
     if not documents:
         return []
     lib = Path(sysconfig.get_path("platlib"))
@@ -80,7 +80,13 @@ def parse(documents):
         str(Path(__file__).with_name("syntax_reader.py")),
         "/reader.py",
     ]
-    for name in GRAMMARS:
+    if review and isinstance(documents, dict):
+        cmd += [
+            "--ro-bind",
+            str(Path(__file__).with_name("python_calls.py")),
+            "/review/python_calls.py",
+        ]
+    for name in () if review else GRAMMARS:
         directory = lib / name
         if directory.is_dir() and not directory.is_symlink():
             cmd += ["--ro-bind", str(directory), "/grammars/" + name]
@@ -90,7 +96,7 @@ def parse(documents):
         "--",
         "/usr/bin/prlimit",
         "--as=201326592",
-        "--cpu=3",
+        "--cpu=1" if review else "--cpu=3",
         "--nproc=1",
         "--",
         "/usr/bin/python3",
@@ -99,18 +105,28 @@ def parse(documents):
         "-B",
         "/reader.py",
     ]
+    if review:
+        cmd.append("--python-review")
     out = subprocess.run(
         cmd,
         input=trees.pack(documents),
         env={"LC_ALL": "C.UTF-8"},
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
-        timeout=5,
+        timeout=0.9 if review else 5,
         check=True,
     )
     require(len(out.stdout) <= 8 * 1024**2, "parser budget")
     rows = json.loads(out.stdout)
-    require(len(rows) == len(documents), "incomplete parse")
+    if review and isinstance(documents, dict):
+        require(
+            isinstance(rows, dict)
+            and isinstance(rows.get("files"), list)
+            and len(rows["files"]) == len(documents["pairs"]),
+            "incomplete review",
+        )
+    else:
+        require(len(rows) == len(documents), "incomplete parse")
     return rows
 
 

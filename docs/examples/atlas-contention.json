@@ -1,0 +1,632 @@
+{
+  "first": {
+    "previous": {
+      "origin": "synthetic-asgi-wal-v1",
+      "units_per_project": 8192,
+      "interval_ms": 25,
+      "runs": [
+        {
+          "extend+extend": {
+            "wall_ms": 990.98,
+            "probes": 129,
+            "worst_ms": 23.03,
+            "writes": 66,
+            "status": [
+              409,
+              409
+            ],
+            "transactions_ms": [
+              4.49,
+              4.62,
+              3.64,
+              3.82
+            ]
+          },
+          "evaluate+finish": {
+            "wall_ms": 1626.65,
+            "probes": 223,
+            "worst_ms": 21.84,
+            "writes": 110,
+            "status": [
+              409,
+              409
+            ],
+            "transactions_ms": [
+              0.42,
+              0.28,
+              0.26,
+              0.08,
+              0.13
+            ]
+          },
+          "activate+activate": {
+            "wall_ms": 1110.84,
+            "probes": 155,
+            "worst_ms": 19.76,
+            "writes": 76,
+            "status": [
+              409,
+              409
+            ],
+            "transactions_ms": [
+              0.11,
+              0.08,
+              0.1,
+              0.1
+            ]
+          },
+          "rollback+rollback": {
+            "wall_ms": 1205.14,
+            "probes": 163,
+            "worst_ms": 21.42,
+            "writes": 82,
+            "status": [
+              409,
+              409
+            ],
+            "transactions_ms": [
+              0.09,
+              0.04,
+              0.09,
+              0.08
+            ]
+          }
+        },
+        {
+          "extend+extend": {
+            "wall_ms": 834.16,
+            "probes": 115,
+            "worst_ms": 23.29,
+            "writes": 56,
+            "status": [
+              409,
+              409
+            ],
+            "transactions_ms": [
+              4.22,
+              3.89,
+              4.9,
+              3.69
+            ]
+          },
+          "evaluate+finish": {
+            "wall_ms": 1771.04,
+            "probes": 238,
+            "worst_ms": 28.48,
+            "writes": 120,
+            "status": [
+              409,
+              409
+            ],
+            "transactions_ms": [
+              0.32,
+              0.21,
+              0.24,
+              0.12,
+              0.13
+            ]
+          },
+          "activate+activate": {
+            "wall_ms": 1128.61,
+            "probes": 159,
+            "worst_ms": 23.41,
+            "writes": 78,
+            "status": [
+              409,
+              409
+            ],
+            "transactions_ms": [
+              0.12,
+              0.07,
+              0.13,
+              0.08
+            ]
+          },
+          "rollback+rollback": {
+            "wall_ms": 2177.79,
+            "probes": 127,
+            "worst_ms": 1274.54,
+            "writes": 62,
+            "status": [
+              409,
+              409
+            ],
+            "transactions_ms": [
+              0.11,
+              0.24,
+              0.15,
+              0.1
+            ]
+          }
+        },
+        {
+          "extend+extend": {
+            "wall_ms": 1104.17,
+            "probes": 140,
+            "worst_ms": 27.98,
+            "writes": 74,
+            "status": [
+              409,
+              409
+            ],
+            "transactions_ms": [
+              6.68,
+              6.24,
+              5.11,
+              3.4
+            ]
+          },
+          "evaluate+finish": {
+            "wall_ms": 1582.11,
+            "probes": 221,
+            "worst_ms": 19.8,
+            "writes": 110,
+            "status": [
+              409,
+              409
+            ],
+            "transactions_ms": [
+              0.39,
+              0.43,
+              0.3,
+              0.11,
+              0.1
+            ]
+          },
+          "activate+activate": {
+            "wall_ms": 1019.21,
+            "probes": 147,
+            "worst_ms": 24.7,
+            "writes": 70,
+            "status": [
+              409,
+              409
+            ],
+            "transactions_ms": [
+              0.1,
+              0.11,
+              0.17,
+              0.11
+            ]
+          },
+          "rollback+rollback": {
+            "wall_ms": 1221.42,
+            "probes": 172,
+            "worst_ms": 15.14,
+            "writes": 86,
+            "status": [
+              409,
+              409
+            ],
+            "transactions_ms": [
+              0.08,
+              0.11,
+              0.14,
+              0.14
+            ]
+          }
+        }
+      ],
+      "maxrss_kib": 109912
+    },
+    "candidate": {
+      "origin": "synthetic-asgi-wal-v1",
+      "units_per_project": 8192,
+      "interval_ms": 25,
+      "runs": [
+        {
+          "extend+extend": {
+            "wall_ms": 1831.56,
+            "probes": 163,
+            "worst_ms": 438.96,
+            "writes": 92,
+            "status": [
+              200,
+              200
+            ],
+            "transactions_ms": [
+              5.79,
+              4.62,
+              200.82,
+              213.3
+            ]
+          },
+          "evaluate+finish": {
+            "wall_ms": 13030.77,
+            "probes": 249,
+            "worst_ms": 9819.6,
+            "writes": 178,
+            "status": [
+              200,
+              200
+            ],
+            "transactions_ms": [
+              0.42,
+              141.31,
+              0.18,
+              0.24,
+              230.36
+            ]
+          },
+          "activate+activate": {
+            "wall_ms": 3167.15,
+            "probes": 174,
+            "worst_ms": 210.69,
+            "writes": 156,
+            "status": [
+              200,
+              200
+            ],
+            "transactions_ms": [
+              0.19,
+              0.24,
+              162.46,
+              193.74
+            ]
+          },
+          "rollback+rollback": {
+            "wall_ms": 3556.13,
+            "probes": 172,
+            "worst_ms": 359.18,
+            "writes": 158,
+            "status": [
+              200,
+              200
+            ],
+            "transactions_ms": [
+              0.25,
+              0.22,
+              341.89,
+              293.78
+            ]
+          }
+        },
+        {
+          "extend+extend": {
+            "wall_ms": 3227.89,
+            "probes": 129,
+            "worst_ms": 780.76,
+            "writes": 110,
+            "status": [
+              200,
+              200
+            ],
+            "transactions_ms": [
+              14.23,
+              17.93,
+              761.31,
+              467.42
+            ]
+          },
+          "evaluate+finish": {
+            "wall_ms": 4853.03,
+            "probes": 292,
+            "worst_ms": 425.78,
+            "writes": 234,
+            "status": [
+              200,
+              200
+            ],
+            "transactions_ms": [
+              0.15,
+              0.2,
+              417.17,
+              0.21,
+              296.68
+            ]
+          },
+          "activate+activate": {
+            "wall_ms": 3292.05,
+            "probes": 180,
+            "worst_ms": 344.81,
+            "writes": 146,
+            "status": [
+              200,
+              200
+            ],
+            "transactions_ms": [
+              0.15,
+              0.89,
+              313.15,
+              214.46
+            ]
+          },
+          "rollback+rollback": {
+            "wall_ms": 3981.81,
+            "probes": 168,
+            "worst_ms": 1174.96,
+            "writes": 144,
+            "status": [
+              200,
+              200
+            ],
+            "transactions_ms": [
+              0.19,
+              0.36,
+              847.72,
+              290.43
+            ]
+          }
+        },
+        {
+          "extend+extend": {
+            "wall_ms": 2105.67,
+            "probes": 107,
+            "worst_ms": 635.65,
+            "writes": 80,
+            "status": [
+              200,
+              200
+            ],
+            "transactions_ms": [
+              8.26,
+              16.85,
+              294.95,
+              324.53
+            ]
+          },
+          "evaluate+finish": {
+            "wall_ms": 3520.59,
+            "probes": 254,
+            "worst_ms": 150.18,
+            "writes": 182,
+            "status": [
+              200,
+              200
+            ],
+            "transactions_ms": [
+              0.17,
+              0.35,
+              135.68,
+              0.46,
+              111.6
+            ]
+          },
+          "activate+activate": {
+            "wall_ms": 2390.77,
+            "probes": 216,
+            "worst_ms": 155.51,
+            "writes": 124,
+            "status": [
+              200,
+              200
+            ],
+            "transactions_ms": [
+              0.13,
+              0.1,
+              130.63,
+              126.8
+            ]
+          },
+          "rollback+rollback": {
+            "wall_ms": 2068.06,
+            "probes": 194,
+            "worst_ms": 267.62,
+            "writes": 102,
+            "status": [
+              200,
+              200
+            ],
+            "transactions_ms": [
+              0.11,
+              0.08,
+              137.5,
+              127.6
+            ]
+          }
+        }
+      ],
+      "maxrss_kib": 112300
+    }
+  },
+  "instrumented": {
+    "previous": {
+      "origin": "synthetic-asgi-wal-v2",
+      "units_per_project": 8192,
+      "interval_ms": 25,
+      "runs": [
+        {
+          "extend+extend": {
+            "wall_ms": 1506.51,
+            "probes": 92,
+            "worst_ms": 435.62,
+            "writes": 66,
+            "status": [
+              409,
+              409
+            ],
+            "transactions_ms": [
+              8.81,
+              10.31,
+              5.86,
+              6.96
+            ],
+            "transaction_cpu_ms": [
+              7.88,
+              7.05,
+              5.65,
+              5.42
+            ],
+            "slowest_pair_ms": 419.01
+          },
+          "evaluate+finish": {
+            "wall_ms": 5298.91,
+            "probes": 214,
+            "worst_ms": 1345.73,
+            "writes": 156,
+            "status": [
+              409,
+              "deferred"
+            ],
+            "transactions_ms": [
+              0.17,
+              3.6,
+              0.2,
+              0.4,
+              0.19
+            ],
+            "transaction_cpu_ms": [
+              0.17,
+              0.43,
+              0.2,
+              0.4,
+              0.19
+            ],
+            "slowest_pair_ms": 1343.19
+          },
+          "activate+activate": {
+            "wall_ms": 1909.12,
+            "probes": 131,
+            "worst_ms": 39.67,
+            "writes": 100,
+            "status": [
+              409,
+              409
+            ],
+            "transactions_ms": [
+              0.19,
+              0.11,
+              0.16,
+              0.16
+            ],
+            "transaction_cpu_ms": [
+              0.21,
+              0.12,
+              0.17,
+              0.17
+            ],
+            "slowest_pair_ms": 33.32
+          },
+          "rollback+rollback": {
+            "wall_ms": 2066.38,
+            "probes": 163,
+            "worst_ms": 47.13,
+            "writes": 110,
+            "status": [
+              409,
+              409
+            ],
+            "transactions_ms": [
+              0.2,
+              0.11,
+              0.56,
+              0.14
+            ],
+            "transaction_cpu_ms": [
+              0.2,
+              0.12,
+              0.32,
+              0.14
+            ],
+            "slowest_pair_ms": 41.24
+          }
+        }
+      ],
+      "maxrss_kib": 110976
+    },
+    "candidate": {
+      "origin": "synthetic-asgi-wal-v2",
+      "units_per_project": 8192,
+      "interval_ms": 25,
+      "runs": [
+        {
+          "extend+extend": {
+            "wall_ms": 2055.95,
+            "probes": 146,
+            "worst_ms": 524.61,
+            "writes": 88,
+            "status": [
+              200,
+              200
+            ],
+            "transactions_ms": [
+              8.36,
+              6.66,
+              231.95,
+              265.46
+            ],
+            "transaction_cpu_ms": [
+              7.18,
+              6.18,
+              189.49,
+              221.11
+            ],
+            "slowest_pair_ms": 20.41
+          },
+          "evaluate+finish": {
+            "wall_ms": 3312.8,
+            "probes": 237,
+            "worst_ms": 421.29,
+            "writes": 152,
+            "status": [
+              200,
+              "filled"
+            ],
+            "transactions_ms": [
+              0.82,
+              0.18,
+              0.17,
+              397.99,
+              130.03
+            ],
+            "transaction_cpu_ms": [
+              0.34,
+              0.19,
+              0.16,
+              168.01,
+              101.09
+            ],
+            "slowest_pair_ms": 25.05
+          },
+          "activate+activate": {
+            "wall_ms": 2640.04,
+            "probes": 193,
+            "worst_ms": 266.13,
+            "writes": 120,
+            "status": [
+              200,
+              200
+            ],
+            "transactions_ms": [
+              0.19,
+              0.44,
+              238.92,
+              188.69
+            ],
+            "transaction_cpu_ms": [
+              0.19,
+              0.12,
+              152.29,
+              144.88
+            ],
+            "slowest_pair_ms": 154.08
+          },
+          "rollback+rollback": {
+            "wall_ms": 2935.43,
+            "probes": 134,
+            "worst_ms": 433.59,
+            "writes": 112,
+            "status": [
+              200,
+              200
+            ],
+            "transactions_ms": [
+              0.18,
+              0.17,
+              216.44,
+              193.12
+            ],
+            "transaction_cpu_ms": [
+              0.19,
+              0.18,
+              171.04,
+              159.03
+            ],
+            "slowest_pair_ms": 121.58
+          }
+        }
+      ],
+      "maxrss_kib": 108280
+    }
+  }
+}

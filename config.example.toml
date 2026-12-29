@@ -3,8 +3,14 @@
 registered_cloud_providers = []
 # Automatic task context and structural indexing on authorized roots.
 agent_rag = true
+# Owner-only experiment for MCP context. standard | measure | share. See docs/MCP_CACHE.md.
+mcp_embedding_policy = "standard"
+# Unix expiry for the optional subscription-only RAG advisor. 0 disables it.
+rag_advisor_until = 0
 # Optional offline NPU classifier, see docs/LOCAL_ORDER.md
 local_order = false
+# Owner only, requires warm-v1 and barrier-v1. See docs/NPU_SESSIONS.md.
+npu_warm_seconds = 0
 # Subscription only, approved projects only, no repository access.
 local_order_codex_fallback = false
 adaptive_routing = true
@@ -12,6 +18,9 @@ codex_supervision = false
 # Optional automatic provider usage refresh. Zero disables it.
 quota_refresh_seconds = 0
 codex_included_only_confirmed = false
+# Optional observation of the requested Codex model, only in the worker sandbox.
+# Requires a reviewed, compatible CLI. See docs/AGENT_EVALUATION.md.
+codex_request_metrics = false
 local_gguf = ""
 default_mode = "BALANCED"
 max_parallel_tasks = 2
@@ -29,6 +38,8 @@ model_preferences = ["kimi-code/kimi-for-coding"]
 quota_cooldown = 3600
 retry_base = 60
 [strata]
+# Optional. Pin only after enrolling all model ingress paths. See docs/STRATA_LEASES.md.
+# fence_node_id = "REPLACE_WITH_OWNER_VERIFIED_NODE_ID"
 enabled = false
 model = "qwen4-35b-a3b-compact"
 request_timeout_seconds = 300

@@ -25,7 +25,13 @@ def lookup(e, pid, signature):
             return job
 
 
-def allowed(e, pid):
+def allowed(e, pid, signature=""):
+    from . import rag_advisor, skill_duplicates
+
+    if signature.startswith(skill_duplicates.PREFIX):
+        return skill_duplicates.allowed(e, pid, signature)
+    if signature.startswith(rag_advisor.PREFIX):
+        return rag_advisor.can_run(e, pid)
     if not (
         e.cfg.local_order
         and not e.cfg.local_gguf
@@ -151,6 +157,13 @@ def current(e, t):
 
 
 def prompt(e, t):
+    from . import rag_advisor, skill_duplicates
+
+    if t["order_digest"].startswith(skill_duplicates.PREFIX):
+        return skill_duplicates.prompt(e, t)
+
+    if t["order_digest"].startswith(rag_advisor.PREFIX):
+        return rag_advisor.prompt(e, t)
     from .local_order import present
 
     require(
@@ -171,6 +184,13 @@ def prompt(e, t):
 
 
 def finish(e, t, result):
+    from . import rag_advisor, skill_duplicates
+
+    if t["order_digest"].startswith(skill_duplicates.PREFIX):
+        return skill_duplicates.finish(e, t, result)
+
+    if t["order_digest"].startswith(rag_advisor.PREFIX):
+        return rag_advisor.finish(e, t, result)
     from .local_order import validate
 
     n = len(current(e, t))

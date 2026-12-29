@@ -422,6 +422,7 @@ def preflight(root, base, ref):
             "-z",
             "--untracked-files=all",
             "--ignore-submodules=none",
+            env={"GIT_OPTIONAL_LOCKS": "0"},
         ),
         "dirty worktree",
     )
@@ -511,6 +512,8 @@ def integrate(project, base, ref, a, b, limit, subject, pending=None):
     preflight(root, base, ref)
     if pending:
         pending(commit)
+        # Committing the intent may have waited for a different SQLite writer.
+        preflight(root, base, ref)
     git(
         root,
         "merge",
@@ -520,7 +523,12 @@ def integrate(project, base, ref, a, b, limit, subject, pending=None):
         "--no-edit",
         commit,
     )
-    require(head(root) == commit, "verify HEAD manually")
+    verify_checkout(root, commit, ref, a, b)
+    return commit
+
+
+def verify_checkout(root, commit, ref, a, b):
+    require(head(root) == commit and branch(root) == ref, "verify HEAD manually")
     for k in changed(a, b):
         f = root / k
         require(f.resolve() == f, "unexpected link")
@@ -532,5 +540,37 @@ def integrate(project, base, ref, a, b, limit, subject, pending=None):
                 "check checkout manually",
             )
         else:
-            require(not f.exists(), "check deletion manually")
-    return commit
+            require(not f.exists() and not f.is_symlink(), "check deletion manually")
+
+
+def verify_transition(project, commit, parent, ref, before, after, limit):
+    """Observe the expected commit without running a second Git integration."""
+    root = project.root
+    preflight(root, commit, ref)
+    headers = git(root, "cat-file", "commit", commit).split(b"\n\n", 1)[0].splitlines()
+    require(
+        [h for h in headers if h.startswith(b"parent ")]
+        == [b"parent " + parent.encode()],
+        "unexpected commit parent",
+    )
+    require(snapshot(project, commit, limit) == after, "committed tree mismatch")
+    verify_checkout(root, commit, ref, before, after)
+    preflight(root, commit, ref)
+    return transition_witness(root, ref, before, after)
+
+
+def transition_witness(root, ref, before, after):
+    """Detect external writers during the handoff from the Git reader thread."""
+    g = root / ".git"
+    require(ref.startswith("refs/heads/") and ".." not in ref, "invalid reference")
+    paths = [root, g / "HEAD", g / "index", g / ref, g / "packed-refs"]
+    paths.extend(root / path for path in changed(before, after))
+    result = []
+    for path in paths:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            result.append(None)
+        else:
+            result.append((info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size))
+    return result

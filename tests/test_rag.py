@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import httpx
 import pytest
+
 from worker import knowledge_socket, memory, rag, strata
 from worker import strata_mode as sm
 
@@ -296,3 +297,40 @@ async def test_cite_condition_after_signature(e):
             "quote": "if linked: return False",
         }
     ]
+
+
+@host
+@run
+async def test_bad_line_cannot_borrow_last_line_or_hide_other_references(e):
+    setup(e)
+    e.daemon = True
+    make(e)
+    root = e.read_project("demo", shared=False)
+    bad = [
+        {"path": "guide.md", "line": n, "text": "Тестирование"}
+        for n in (0, -1, 3, True, None, "1")
+    ]
+    good = {"path": "guide.md", "line": 2, "text": "Тестирование"}
+    evidence = rag.excerpts(root, (), False, strata_revision(root), bad + [good])
+    assert [(s["line"], s["end_line"], s["text"]) for s in evidence] == [
+        (2, 2, "Тестирование автомобиля")
+    ]
+
+
+@host
+@run
+async def test_invalid_line_does_not_spend_file_slots(e):
+    setup(e)
+    e.daemon = True
+    make(e)
+    root = e.read_project("demo", shared=False)
+    fake = [
+        {"path": path, "line": 0, "text": "invalid"}
+        for path in ("app.py", "map.py", "decisions.md", "test_app.py")
+    ]
+    good = {"path": "guide.md", "line": 2, "text": "Тестирование"}
+    with patch.object(
+        rag.strata_access, "index", wraps=rag.strata_access.index
+    ) as read:
+        result = rag.excerpts(root, (), False, strata_revision(root), fake + [good])
+    assert read.call_count == 1 and result[0]["path"] == "guide.md"

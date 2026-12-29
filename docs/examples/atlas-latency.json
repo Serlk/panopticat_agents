@@ -1,0 +1,526 @@
+{
+  "previous": {
+    "sparse": {
+      "units": 8192,
+      "origin": "synthetic-asgi-control-v2",
+      "dense": false,
+      "runs": [
+        {
+          "plan": {
+            "wall_ms": 132.58,
+            "probes": 22,
+            "worst_ms": 5.39
+          },
+          "begin": {
+            "wall_ms": 224.03,
+            "probes": 3,
+            "worst_ms": 205.88
+          },
+          "finish": {
+            "wall_ms": 176.89,
+            "probes": 7,
+            "worst_ms": 133.56
+          },
+          "evaluate": {
+            "wall_ms": 664.56,
+            "probes": 115,
+            "worst_ms": 2.57
+          },
+          "activate": {
+            "wall_ms": 181.06,
+            "probes": 4,
+            "worst_ms": 156.27
+          },
+          "rollback": {
+            "wall_ms": 184.97,
+            "probes": 4,
+            "worst_ms": 160.33
+          }
+        },
+        {
+          "plan": {
+            "wall_ms": 162.03,
+            "probes": 26,
+            "worst_ms": 5.12
+          },
+          "begin": {
+            "wall_ms": 236.52,
+            "probes": 4,
+            "worst_ms": 213.43
+          },
+          "finish": {
+            "wall_ms": 182.83,
+            "probes": 8,
+            "worst_ms": 132.28
+          },
+          "evaluate": {
+            "wall_ms": 677.63,
+            "probes": 114,
+            "worst_ms": 4.18
+          },
+          "activate": {
+            "wall_ms": 181.21,
+            "probes": 4,
+            "worst_ms": 157.47
+          },
+          "rollback": {
+            "wall_ms": 185.86,
+            "probes": 4,
+            "worst_ms": 161.74
+          }
+        },
+        {
+          "plan": {
+            "wall_ms": 131.9,
+            "probes": 22,
+            "worst_ms": 4.63
+          },
+          "begin": {
+            "wall_ms": 227.21,
+            "probes": 3,
+            "worst_ms": 208.64
+          },
+          "finish": {
+            "wall_ms": 182.46,
+            "probes": 8,
+            "worst_ms": 133.64
+          },
+          "evaluate": {
+            "wall_ms": 675.81,
+            "probes": 116,
+            "worst_ms": 3.68
+          },
+          "activate": {
+            "wall_ms": 178.15,
+            "probes": 4,
+            "worst_ms": 154.33
+          },
+          "rollback": {
+            "wall_ms": 176.68,
+            "probes": 4,
+            "worst_ms": 152.61
+          }
+        }
+      ],
+      "median": {
+        "plan": {
+          "wall_ms": 132.58,
+          "worst_ms": 5.12
+        },
+        "begin": {
+          "wall_ms": 227.21,
+          "worst_ms": 208.64
+        },
+        "finish": {
+          "wall_ms": 182.46,
+          "worst_ms": 133.56
+        },
+        "evaluate": {
+          "wall_ms": 675.81,
+          "worst_ms": 3.68
+        },
+        "activate": {
+          "wall_ms": 181.06,
+          "worst_ms": 156.27
+        },
+        "rollback": {
+          "wall_ms": 184.97,
+          "worst_ms": 160.33
+        }
+      },
+      "maxrss_kib": 126576
+    },
+    "dense": {
+      "units": 8192,
+      "origin": "synthetic-asgi-control-v2",
+      "dense": true,
+      "runs": [
+        {
+          "plan": {
+            "wall_ms": 94.14,
+            "probes": 16,
+            "worst_ms": 1.53
+          },
+          "begin": {
+            "wall_ms": 80.03,
+            "probes": 3,
+            "worst_ms": 62.44
+          },
+          "finish": {
+            "wall_ms": 222.33,
+            "probes": 15,
+            "worst_ms": 87.64
+          },
+          "evaluate": {
+            "wall_ms": 400.68,
+            "probes": 68,
+            "worst_ms": 2.88
+          },
+          "activate": {
+            "wall_ms": 164.58,
+            "probes": 4,
+            "worst_ms": 141.22
+          },
+          "rollback": {
+            "wall_ms": 160.47,
+            "probes": 3,
+            "worst_ms": 142.1
+          }
+        },
+        {
+          "plan": {
+            "wall_ms": 86.33,
+            "probes": 14,
+            "worst_ms": 5.0
+          },
+          "begin": {
+            "wall_ms": 73.45,
+            "probes": 3,
+            "worst_ms": 55.4
+          },
+          "finish": {
+            "wall_ms": 208.19,
+            "probes": 14,
+            "worst_ms": 87.02
+          },
+          "evaluate": {
+            "wall_ms": 400.44,
+            "probes": 66,
+            "worst_ms": 4.94
+          },
+          "activate": {
+            "wall_ms": 171.64,
+            "probes": 4,
+            "worst_ms": 148.69
+          },
+          "rollback": {
+            "wall_ms": 168.16,
+            "probes": 4,
+            "worst_ms": 144.29
+          }
+        },
+        {
+          "plan": {
+            "wall_ms": 101.42,
+            "probes": 16,
+            "worst_ms": 3.81
+          },
+          "begin": {
+            "wall_ms": 77.93,
+            "probes": 3,
+            "worst_ms": 59.89
+          },
+          "finish": {
+            "wall_ms": 220.85,
+            "probes": 15,
+            "worst_ms": 95.06
+          },
+          "evaluate": {
+            "wall_ms": 429.17,
+            "probes": 73,
+            "worst_ms": 1.9
+          },
+          "activate": {
+            "wall_ms": 168.53,
+            "probes": 3,
+            "worst_ms": 150.01
+          },
+          "rollback": {
+            "wall_ms": 169.89,
+            "probes": 4,
+            "worst_ms": 146.66
+          }
+        }
+      ],
+      "median": {
+        "plan": {
+          "wall_ms": 94.14,
+          "worst_ms": 3.81
+        },
+        "begin": {
+          "wall_ms": 77.93,
+          "worst_ms": 59.89
+        },
+        "finish": {
+          "wall_ms": 220.85,
+          "worst_ms": 87.64
+        },
+        "evaluate": {
+          "wall_ms": 400.68,
+          "worst_ms": 2.88
+        },
+        "activate": {
+          "wall_ms": 168.53,
+          "worst_ms": 148.69
+        },
+        "rollback": {
+          "wall_ms": 168.16,
+          "worst_ms": 144.29
+        }
+      },
+      "maxrss_kib": 118248
+    }
+  },
+  "candidate": {
+    "sparse": {
+      "units": 8192,
+      "origin": "synthetic-asgi-control-v2",
+      "dense": false,
+      "runs": [
+        {
+          "plan": {
+            "wall_ms": 132.24,
+            "probes": 22,
+            "worst_ms": 3.01
+          },
+          "begin": {
+            "wall_ms": 202.74,
+            "probes": 22,
+            "worst_ms": 73.28
+          },
+          "finish": {
+            "wall_ms": 209.21,
+            "probes": 35,
+            "worst_ms": 3.85
+          },
+          "evaluate": {
+            "wall_ms": 721.57,
+            "probes": 121,
+            "worst_ms": 3.1
+          },
+          "activate": {
+            "wall_ms": 208.73,
+            "probes": 32,
+            "worst_ms": 22.8
+          },
+          "rollback": {
+            "wall_ms": 201.09,
+            "probes": 32,
+            "worst_ms": 20.29
+          }
+        },
+        {
+          "plan": {
+            "wall_ms": 133.5,
+            "probes": 22,
+            "worst_ms": 3.08
+          },
+          "begin": {
+            "wall_ms": 206.33,
+            "probes": 22,
+            "worst_ms": 77.52
+          },
+          "finish": {
+            "wall_ms": 209.51,
+            "probes": 35,
+            "worst_ms": 4.69
+          },
+          "evaluate": {
+            "wall_ms": 687.07,
+            "probes": 116,
+            "worst_ms": 3.07
+          },
+          "activate": {
+            "wall_ms": 208.96,
+            "probes": 32,
+            "worst_ms": 22.7
+          },
+          "rollback": {
+            "wall_ms": 206.25,
+            "probes": 33,
+            "worst_ms": 23.4
+          }
+        },
+        {
+          "plan": {
+            "wall_ms": 131.88,
+            "probes": 21,
+            "worst_ms": 8.08
+          },
+          "begin": {
+            "wall_ms": 204.18,
+            "probes": 21,
+            "worst_ms": 81.69
+          },
+          "finish": {
+            "wall_ms": 209.46,
+            "probes": 35,
+            "worst_ms": 4.37
+          },
+          "evaluate": {
+            "wall_ms": 671.01,
+            "probes": 115,
+            "worst_ms": 3.27
+          },
+          "activate": {
+            "wall_ms": 200.54,
+            "probes": 32,
+            "worst_ms": 24.24
+          },
+          "rollback": {
+            "wall_ms": 198.44,
+            "probes": 30,
+            "worst_ms": 24.35
+          }
+        }
+      ],
+      "median": {
+        "plan": {
+          "wall_ms": 132.24,
+          "worst_ms": 3.08
+        },
+        "begin": {
+          "wall_ms": 204.18,
+          "worst_ms": 77.52
+        },
+        "finish": {
+          "wall_ms": 209.46,
+          "worst_ms": 4.37
+        },
+        "evaluate": {
+          "wall_ms": 687.07,
+          "worst_ms": 3.1
+        },
+        "activate": {
+          "wall_ms": 208.73,
+          "worst_ms": 22.8
+        },
+        "rollback": {
+          "wall_ms": 201.09,
+          "worst_ms": 23.4
+        }
+      },
+      "maxrss_kib": 126840
+    },
+    "dense": {
+      "units": 8192,
+      "origin": "synthetic-asgi-control-v2",
+      "dense": true,
+      "runs": [
+        {
+          "plan": {
+            "wall_ms": 82.08,
+            "probes": 13,
+            "worst_ms": 2.9
+          },
+          "begin": {
+            "wall_ms": 87.19,
+            "probes": 13,
+            "worst_ms": 10.95
+          },
+          "finish": {
+            "wall_ms": 241.56,
+            "probes": 34,
+            "worst_ms": 30.67
+          },
+          "evaluate": {
+            "wall_ms": 417.94,
+            "probes": 71,
+            "worst_ms": 3.21
+          },
+          "activate": {
+            "wall_ms": 198.43,
+            "probes": 22,
+            "worst_ms": 70.05
+          },
+          "rollback": {
+            "wall_ms": 201.83,
+            "probes": 24,
+            "worst_ms": 62.83
+          }
+        },
+        {
+          "plan": {
+            "wall_ms": 82.6,
+            "probes": 14,
+            "worst_ms": 2.73
+          },
+          "begin": {
+            "wall_ms": 85.74,
+            "probes": 13,
+            "worst_ms": 11.5
+          },
+          "finish": {
+            "wall_ms": 230.34,
+            "probes": 34,
+            "worst_ms": 30.27
+          },
+          "evaluate": {
+            "wall_ms": 402.73,
+            "probes": 69,
+            "worst_ms": 5.54
+          },
+          "activate": {
+            "wall_ms": 218.32,
+            "probes": 25,
+            "worst_ms": 68.96
+          },
+          "rollback": {
+            "wall_ms": 202.15,
+            "probes": 23,
+            "worst_ms": 66.1
+          }
+        },
+        {
+          "plan": {
+            "wall_ms": 95.98,
+            "probes": 15,
+            "worst_ms": 5.18
+          },
+          "begin": {
+            "wall_ms": 87.06,
+            "probes": 13,
+            "worst_ms": 12.26
+          },
+          "finish": {
+            "wall_ms": 245.53,
+            "probes": 35,
+            "worst_ms": 34.35
+          },
+          "evaluate": {
+            "wall_ms": 416.78,
+            "probes": 70,
+            "worst_ms": 4.61
+          },
+          "activate": {
+            "wall_ms": 200.93,
+            "probes": 24,
+            "worst_ms": 63.15
+          },
+          "rollback": {
+            "wall_ms": 199.7,
+            "probes": 24,
+            "worst_ms": 61.05
+          }
+        }
+      ],
+      "median": {
+        "plan": {
+          "wall_ms": 82.6,
+          "worst_ms": 2.9
+        },
+        "begin": {
+          "wall_ms": 87.06,
+          "worst_ms": 11.5
+        },
+        "finish": {
+          "wall_ms": 241.56,
+          "worst_ms": 30.67
+        },
+        "evaluate": {
+          "wall_ms": 416.78,
+          "worst_ms": 4.61
+        },
+        "activate": {
+          "wall_ms": 200.93,
+          "worst_ms": 68.96
+        },
+        "rollback": {
+          "wall_ms": 201.83,
+          "worst_ms": 62.83
+        }
+      },
+      "maxrss_kib": 117748
+    }
+  }
+}

@@ -6,7 +6,8 @@ import socket
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from worker import board
+
+from worker import board, workload_cost
 from worker import local_encoder as encoder
 from worker import local_order as lo
 from worker import order_fallback as fo
@@ -159,6 +160,7 @@ async def test_codex_fallback_recovery(e):
         await asyncio.gather(*e.live.values())
         t = e.all()[0]
         assert t["status"] == "COMPLETED", t.get("reason")
+        assert workload_cost.source(t) == "ORDER_FALLBACK"
         assert "Написать тесты" not in json.dumps(t, ensure_ascii=False)
         assert not k.calls and len(c.calls) == 1
         report = lo.report(e, "demo")
@@ -269,3 +271,157 @@ async def test_unavailable_project_and_budget(e):
         with patch.object(e.providers, "quota", return_value=(0, [])):
             await lo.cycle(e)
         assert not e.all() and not c.calls and not k.calls
+
+
+def test_npu_start_window_is_shared_and_expires(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from worker import lab_workloads
+
+    path = tmp_path / "starts"
+    monkeypatch.setattr(lo, "ACTIVATIONS", path)
+    for _ in range(4):
+        lo.reserve_activation()
+    initial = path.read_bytes()
+    assert len(initial) == 32 and path.stat().st_mode & 0o777 == 0o600
+    # Fresh process, no shared interpreter state or SQLite workspace.
+    code = """import sys
+from pathlib import Path
+from worker import local_order as lo, lab_workloads
+lo.ACTIVATIONS=Path(sys.argv[1])
+try:
+    lo.reserve_activation()
+except lab_workloads.Busy:
+    sys.exit(0)
+sys.exit(1)
+"""
+    subprocess.run(
+        [sys.executable, "-B", "-c", code, str(path)],
+        cwd=Path(__file__).resolve().parents[1],
+        timeout=10,
+        check=True,
+    )
+    assert path.read_bytes() == initial
+    oldest = lo.HISTORY.unpack(initial)[0]
+    with (
+        patch.object(lo.time, "monotonic_ns", return_value=oldest + lo.WINDOW_NS - 1),
+        pytest.raises(lab_workloads.Busy),
+    ):
+        lo.reserve_activation()
+    with patch.object(lo.time, "monotonic_ns", return_value=oldest + lo.WINDOW_NS):
+        lo.reserve_activation()
+    assert lo.HISTORY.unpack(path.read_bytes())[-1] == oldest + lo.WINDOW_NS
+
+
+def test_npu_history_invalid_lock_link_and_permissions(tmp_path, monkeypatch):
+    import fcntl
+
+    from worker import lab_workloads
+
+    path = tmp_path / "starts"
+    monkeypatch.setattr(lo, "ACTIVATIONS", path)
+    other = tmp_path / "other"
+    other.write_bytes(b"fixture")
+    path.symlink_to(other)
+    with pytest.raises(OSError):
+        lo.reserve_activation()
+    path.unlink()
+    path.hardlink_to(other)
+    with pytest.raises(ValueError):
+        lo.reserve_activation()
+    assert other.read_bytes() == b"fixture"
+    path.unlink()
+    path.write_bytes(b"bad")
+    path.chmod(0o600)
+    with pytest.raises(ValueError, match="invalid activation history"):
+        lo.reserve_activation()
+    path.write_bytes(b"")
+    path.chmod(0o644)
+    with pytest.raises(ValueError, match="unsafe activation history"):
+        lo.reserve_activation()
+    path.chmod(0o600)
+    with path.open("rb") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with pytest.raises(lab_workloads.Busy):
+            lo.reserve_activation()
+    assert not path.read_bytes()
+
+
+@run
+async def test_cold_warm_and_barrier_consume_same_window_before_connect(e):
+    from worker import lab_workloads, warm_encoder
+
+    with (
+        patch.object(lo, "ACTIVATIONS", e.root / "starts"),
+        patch.object(lo, "present", return_value=True),
+        patch.object(
+            asyncio, "open_unix_connection", side_effect=ConnectionRefusedError
+        ) as connect,
+    ):
+        for operation in (
+            lo.exchange(["query"]),
+            warm_encoder.connect(),
+            lo.exchange({"op": "barrier-v1", "nonce": "fixture"}),
+            lo.exchange(["query"]),
+        ):
+            with pytest.raises(ConnectionRefusedError):
+                await operation
+        assert connect.await_count == 4
+        with pytest.raises(lab_workloads.Busy):
+            await lab_workloads.accelerated(e, lo.exchange, ["query"])
+        with pytest.raises(lab_workloads.Busy):
+            await warm_encoder.connect()
+        assert connect.await_count == 4
+        assert not lab_workloads.reason(e, "NPU") and not lo.NPU.locked()
+
+
+@run
+async def test_project_retry_does_not_disable_other_projects(e):
+    setup(e)
+    other = e.root / "other"
+    other.mkdir()
+    pid = e.register(other, watch=True)
+    with (
+        patch.object(lo, "present", return_value=True) as present,
+        patch.object(lo, "encode", new=AsyncMock(side_effect=TimeoutError)) as enc,
+        patch.object(fo, "enqueue") as enqueue,
+    ):
+        await lo.cycle(e)
+        assert enc.await_count == 1
+        assert enqueue.call_count == 1
+        retry = lo.report(e, "demo")
+        assert retry["reason"] == "retry" and 0 < retry["retry_seconds"] <= 900
+        assert lo.status(e)["partial"] is True
+        other_view = lo.report(e, pid)
+        assert other_view["state"] == "IDLE"
+        assert not {"partial", "reason", "retry_seconds"}.intersection(other_view)
+        present.return_value = False
+        assert lo.report(e, pid)["reason"] == "socket"
+        assert lo.status(e)["reason"] == "socket"
+        present.return_value = True
+        e.local_retry["demo"] = 0
+        assert lo.report(e, "demo")["state"] == "IDLE"
+        assert "partial" not in lo.status(e)
+        assert enc.await_count == 1 and enqueue.call_count == 1
+
+
+def test_status_is_passive_and_does_not_confuse_causes(e):
+    setup(e)
+    with patch.object(lo, "present", return_value=True) as present:
+        e.local_status = {"state": "BUSY"}
+        assert lo.status(e)["state"] == "BUSY"
+        e.local_status = {"state": "UNAVAILABLE", "reason": "monitor"}
+        assert lo.report(e, "demo")["reason"] == "monitor"
+        e.local_status = {"state": "IDLE"}
+        with patch.object(lo, "cached", return_value={"result": "{}"}):
+            result = lo.report(e, "demo")
+            assert result["invalid_result"] and result["state"] == "IDLE"
+            assert "groups" not in result
+        present.return_value = False
+        e.local_status = {"state": "PAUSED"}
+        assert lo.report(e, "demo")["state"] == "PAUSED"
+        e.cfg.local_order = False
+        assert lo.status(e)["state"] == "OFF"
+    assert not e.all()

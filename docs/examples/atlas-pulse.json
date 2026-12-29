@@ -1,0 +1,722 @@
+{
+  "legacy": {
+    "origin": "synthetic-asgi-wal-v2",
+    "units_per_project": 8192,
+    "interval_ms": 25,
+    "runs": [
+      {
+        "extend+extend": {
+          "wall_ms": 3668.26,
+          "probes": 86,
+          "worst_ms": 1596.95,
+          "writes": 60,
+          "status": [
+            200,
+            200
+          ],
+          "transactions_ms": [
+            13.62,
+            10.15,
+            1567.89,
+            319.17
+          ],
+          "transaction_cpu_ms": [
+            7.76,
+            6.88,
+            270.76,
+            216.07
+          ],
+          "slowest_pair_ms": 499.2
+        },
+        "evaluate+finish": {
+          "wall_ms": 5600.46,
+          "probes": 147,
+          "worst_ms": 2770.68,
+          "writes": 104,
+          "status": [
+            200,
+            "filled"
+          ],
+          "transactions_ms": [
+            0.27,
+            0.15,
+            0.24,
+            99.82,
+            112.63
+          ],
+          "transaction_cpu_ms": [
+            0.27,
+            0.15,
+            0.22,
+            96.09,
+            110.42
+          ],
+          "slowest_pair_ms": 2764.64
+        },
+        "activate+activate": {
+          "wall_ms": 2564.95,
+          "probes": 226,
+          "worst_ms": 255.74,
+          "writes": 136,
+          "status": [
+            200,
+            200
+          ],
+          "transactions_ms": [
+            0.16,
+            0.11,
+            120.3,
+            113.91
+          ],
+          "transaction_cpu_ms": [
+            0.17,
+            0.11,
+            104.96,
+            112.44
+          ],
+          "slowest_pair_ms": 22.32
+        },
+        "rollback+rollback": {
+          "wall_ms": 2289.17,
+          "probes": 225,
+          "worst_ms": 200.92,
+          "writes": 124,
+          "status": [
+            200,
+            200
+          ],
+          "transactions_ms": [
+            0.14,
+            0.11,
+            87.52,
+            105.9
+          ],
+          "transaction_cpu_ms": [
+            0.14,
+            0.11,
+            86.49,
+            90.85
+          ],
+          "slowest_pair_ms": 50.07
+        }
+      }
+    ],
+    "maxrss_kib": 106836
+  },
+  "instrumented": {
+    "origin": "synthetic-asgi-wal-v3",
+    "units_per_project": 8192,
+    "interval_ms": 25,
+    "runs": [
+      {
+        "extend+extend": {
+          "wall_ms": 2552.87,
+          "probes": 92,
+          "worst_ms": 1155.22,
+          "worst_probe_ms": {
+            "deadline": 163.48,
+            "awake": 1315.34,
+            "end": 1318.7
+          },
+          "longest_spans_ms": {
+            "same_connection": {
+              "start": 158.53,
+              "end": 1292.94,
+              "duration": 1134.41
+            },
+            "second_connection": {
+              "start": 1292.94,
+              "end": 1315.14,
+              "duration": 22.2
+            },
+            "commit_and_exit": {
+              "start": 2438.8,
+              "end": 2549.94,
+              "duration": 111.14
+            },
+            "initialize_variant": {
+              "start": 2132.5,
+              "end": 2208.83,
+              "duration": 76.33
+            }
+          },
+          "writes": 54,
+          "status": [
+            200,
+            200
+          ],
+          "transactions_ms": [
+            6.12,
+            6.31,
+            237.93,
+            210.05
+          ],
+          "transaction_cpu_ms": [
+            6.1,
+            5.96,
+            174.87,
+            149.19
+          ],
+          "slowest_pair_ms": 1156.61
+        },
+        "evaluate+finish": {
+          "wall_ms": 2726.67,
+          "probes": 234,
+          "worst_ms": 331.25,
+          "worst_probe_ms": {
+            "deadline": 2260.5,
+            "awake": 2572.67,
+            "end": 2591.75
+          },
+          "longest_spans_ms": {
+            "same_connection": {
+              "start": 1970.74,
+              "end": 1992.59,
+              "duration": 21.85
+            },
+            "second_connection": {
+              "start": 26.83,
+              "end": 48.34,
+              "duration": 21.51
+            },
+            "commit_and_exit": {
+              "start": 2553.62,
+              "end": 2572.52,
+              "duration": 18.9
+            }
+          },
+          "writes": 132,
+          "status": [
+            200,
+            "filled"
+          ],
+          "transactions_ms": [
+            0.19,
+            0.29,
+            0.13,
+            314.05,
+            69.66
+          ],
+          "transaction_cpu_ms": [
+            0.19,
+            0.18,
+            0.14,
+            146.05,
+            67.85
+          ],
+          "slowest_pair_ms": 31.14
+        },
+        "activate+activate": {
+          "wall_ms": 1919.67,
+          "probes": 191,
+          "worst_ms": 250.45,
+          "worst_probe_ms": {
+            "deadline": 1669.23,
+            "awake": 1775.9,
+            "end": 1919.69
+          },
+          "longest_spans_ms": {
+            "same_connection": {
+              "start": 877.71,
+              "end": 895.54,
+              "duration": 17.83
+            },
+            "second_connection": {
+              "start": 712.33,
+              "end": 730.05,
+              "duration": 17.72
+            },
+            "commit_and_exit": {
+              "start": 1756.04,
+              "end": 1774.83,
+              "duration": 18.79
+            }
+          },
+          "writes": 102,
+          "status": [
+            200,
+            200
+          ],
+          "transactions_ms": [
+            0.09,
+            0.06,
+            106.95,
+            117.56
+          ],
+          "transaction_cpu_ms": [
+            0.1,
+            0.06,
+            88.41,
+            116.04
+          ],
+          "slowest_pair_ms": 18.64
+        },
+        "rollback+rollback": {
+          "wall_ms": 1950.99,
+          "probes": 194,
+          "worst_ms": 219.41,
+          "worst_probe_ms": {
+            "deadline": 1731.96,
+            "awake": 1838.1,
+            "end": 1951.38
+          },
+          "longest_spans_ms": {
+            "same_connection": {
+              "start": 83.29,
+              "end": 101.05,
+              "duration": 17.76
+            },
+            "second_connection": {
+              "start": 791.97,
+              "end": 809.8,
+              "duration": 17.83
+            },
+            "commit_and_exit": {
+              "start": 1834.79,
+              "end": 1837.51,
+              "duration": 2.73
+            }
+          },
+          "writes": 100,
+          "status": [
+            200,
+            200
+          ],
+          "transactions_ms": [
+            0.1,
+            0.08,
+            107.06,
+            92.38
+          ],
+          "transaction_cpu_ms": [
+            0.11,
+            0.07,
+            104.27,
+            90.64
+          ],
+          "slowest_pair_ms": 18.81
+        }
+      }
+    ],
+    "maxrss_kib": 107840
+  },
+  "instrumented_passive": {
+    "origin": "synthetic-asgi-wal-v3",
+    "units_per_project": 8192,
+    "interval_ms": 25,
+    "runs": [
+      {
+        "extend+extend": {
+          "wall_ms": 1723.4,
+          "probes": 174,
+          "worst_ms": 384.3,
+          "worst_probe_ms": {
+            "deadline": 1339.02,
+            "awake": 1521.34,
+            "end": 1723.32
+          },
+          "longest_spans_ms": {
+            "same_connection": {
+              "start": 451.58,
+              "end": 456.76,
+              "duration": 5.18
+            },
+            "second_connection": {
+              "start": 420.96,
+              "end": 425.33,
+              "duration": 4.37
+            },
+            "commit_and_exit": {
+              "start": 1442.06,
+              "end": 1520.81,
+              "duration": 78.74
+            },
+            "initialize_variant": {
+              "start": 1580.47,
+              "end": 1659.23,
+              "duration": 78.76
+            }
+          },
+          "writes": 96,
+          "status": [
+            200,
+            200
+          ],
+          "transactions_ms": [
+            5.23,
+            5.82,
+            183.67,
+            190.42
+          ],
+          "transaction_cpu_ms": [
+            5.22,
+            5.56,
+            154.26,
+            171.02
+          ],
+          "slowest_pair_ms": 6.78
+        },
+        "evaluate+finish": {
+          "wall_ms": 3215.94,
+          "probes": 311,
+          "worst_ms": 422.6,
+          "worst_probe_ms": {
+            "deadline": 2793.95,
+            "awake": 3212.12,
+            "end": 3216.55
+          },
+          "longest_spans_ms": {
+            "same_connection": {
+              "start": 767.51,
+              "end": 784.0,
+              "duration": 16.48
+            },
+            "second_connection": {
+              "start": 1855.63,
+              "end": 1863.98,
+              "duration": 8.35
+            },
+            "commit_and_exit": {
+              "start": 2879.99,
+              "end": 3211.48,
+              "duration": 331.5
+            }
+          },
+          "writes": 172,
+          "status": [
+            200,
+            "filled"
+          ],
+          "transactions_ms": [
+            0.46,
+            0.5,
+            0.16,
+            242.69,
+            420.83
+          ],
+          "transaction_cpu_ms": [
+            0.19,
+            0.23,
+            0.16,
+            158.9,
+            89.27
+          ],
+          "slowest_pair_ms": 17.62,
+          "preceding_checkpoint": {
+            "busy": 0,
+            "frames": 21,
+            "copied": 21,
+            "wall_ms": 9.41
+          }
+        },
+        "activate+activate": {
+          "wall_ms": 2216.24,
+          "probes": 263,
+          "worst_ms": 238.63,
+          "worst_probe_ms": {
+            "deadline": 1977.56,
+            "awake": 1977.73,
+            "end": 2216.19
+          },
+          "longest_spans_ms": {
+            "same_connection": {
+              "start": 477.62,
+              "end": 483.15,
+              "duration": 5.53
+            },
+            "second_connection": {
+              "start": 276.67,
+              "end": 279.56,
+              "duration": 2.89
+            },
+            "commit_and_exit": {
+              "start": 2094.6,
+              "end": 2100.37,
+              "duration": 5.77
+            }
+          },
+          "writes": 142,
+          "status": [
+            200,
+            200
+          ],
+          "transactions_ms": [
+            0.19,
+            0.29,
+            119.78,
+            111.8
+          ],
+          "transaction_cpu_ms": [
+            0.19,
+            0.17,
+            113.7,
+            106.22
+          ],
+          "slowest_pair_ms": 7.07
+        },
+        "rollback+rollback": {
+          "wall_ms": 2218.43,
+          "probes": 242,
+          "worst_ms": 270.4,
+          "worst_probe_ms": {
+            "deadline": 1948.25,
+            "awake": 2076.56,
+            "end": 2218.65
+          },
+          "longest_spans_ms": {
+            "same_connection": {
+              "start": 1592.55,
+              "end": 1597.93,
+              "duration": 5.38
+            },
+            "second_connection": {
+              "start": 1559.2,
+              "end": 1565.13,
+              "duration": 5.93
+            },
+            "commit_and_exit": {
+              "start": 2206.38,
+              "end": 2211.17,
+              "duration": 4.79
+            }
+          },
+          "writes": 138,
+          "status": [
+            200,
+            200
+          ],
+          "transactions_ms": [
+            0.12,
+            0.11,
+            127.05,
+            127.44
+          ],
+          "transaction_cpu_ms": [
+            0.13,
+            0.11,
+            123.18,
+            122.02
+          ],
+          "slowest_pair_ms": 11.05
+        }
+      }
+    ],
+    "maxrss_kib": 108260
+  },
+  "process_local": {
+    "origin": "synthetic-asgi-wal-v3",
+    "units_per_project": 8192,
+    "interval_ms": 25,
+    "runs": [
+      {
+        "extend+extend": {
+          "wall_ms": 2059.3,
+          "probes": 200,
+          "worst_ms": 485.71,
+          "worst_probe_ms": {
+            "deadline": 1573.69,
+            "awake": 1801.52,
+            "end": 2059.4
+          },
+          "longest_spans_ms": {
+            "same_connection": {
+              "start": 723.5,
+              "end": 727.64,
+              "duration": 4.14
+            },
+            "second_connection": {
+              "start": 727.64,
+              "end": 731.19,
+              "duration": 3.55
+            },
+            "commit_and_exit": {
+              "start": 1706.2,
+              "end": 1800.95,
+              "duration": 94.76
+            },
+            "initialize_variant": {
+              "start": 1893.58,
+              "end": 1970.58,
+              "duration": 77.0
+            }
+          },
+          "writes": 112,
+          "status": [
+            200,
+            200
+          ],
+          "transactions_ms": [
+            7.01,
+            7.42,
+            230.06,
+            247.74
+          ],
+          "transaction_cpu_ms": [
+            6.4,
+            7.11,
+            201.07,
+            220.68
+          ],
+          "slowest_pair_ms": 7.69
+        },
+        "evaluate+finish": {
+          "wall_ms": 3358.6,
+          "probes": 407,
+          "worst_ms": 230.79,
+          "worst_probe_ms": {
+            "deadline": 2960.82,
+            "awake": 3182.84,
+            "end": 3191.61
+          },
+          "longest_spans_ms": {
+            "same_connection": {
+              "start": 1538.27,
+              "end": 1542.75,
+              "duration": 4.48
+            },
+            "second_connection": {
+              "start": 2917.84,
+              "end": 2921.57,
+              "duration": 3.73
+            },
+            "commit_and_exit": {
+              "start": 3327.4,
+              "end": 3354.41,
+              "duration": 27.01
+            }
+          },
+          "writes": 214,
+          "status": [
+            200,
+            "filled"
+          ],
+          "transactions_ms": [
+            0.51,
+            0.93,
+            0.2,
+            224.38,
+            139.51
+          ],
+          "transaction_cpu_ms": [
+            0.23,
+            0.66,
+            0.18,
+            179.32,
+            112.3
+          ],
+          "slowest_pair_ms": 6.37
+        },
+        "activate+activate": {
+          "wall_ms": 2445.54,
+          "probes": 306,
+          "worst_ms": 182.26,
+          "worst_probe_ms": {
+            "deadline": 2263.28,
+            "awake": 2264.75,
+            "end": 2445.54
+          },
+          "longest_spans_ms": {
+            "same_connection": {
+              "start": 1896.4,
+              "end": 1900.21,
+              "duration": 3.81
+            },
+            "second_connection": {
+              "start": 1187.76,
+              "end": 1191.48,
+              "duration": 3.72
+            },
+            "commit_and_exit": {
+              "start": 2353.06,
+              "end": 2354.84,
+              "duration": 1.78
+            }
+          },
+          "writes": 162,
+          "status": [
+            200,
+            200
+          ],
+          "transactions_ms": [
+            0.19,
+            0.1,
+            87.9,
+            87.27
+          ],
+          "transaction_cpu_ms": [
+            0.2,
+            0.11,
+            86.32,
+            85.88
+          ],
+          "slowest_pair_ms": 6.71
+        },
+        "rollback+rollback": {
+          "wall_ms": 1472.99,
+          "probes": 199,
+          "worst_ms": 190.25,
+          "worst_probe_ms": {
+            "deadline": 1282.8,
+            "awake": 1367.9,
+            "end": 1473.05
+          },
+          "longest_spans_ms": {
+            "same_connection": {
+              "start": 517.65,
+              "end": 520.03,
+              "duration": 2.39
+            },
+            "second_connection": {
+              "start": 26.97,
+              "end": 28.44,
+              "duration": 1.47
+            },
+            "commit_and_exit": {
+              "start": 1365.25,
+              "end": 1367.49,
+              "duration": 2.24
+            }
+          },
+          "writes": 96,
+          "status": [
+            200,
+            200
+          ],
+          "transactions_ms": [
+            0.2,
+            0.29,
+            87.66,
+            98.51
+          ],
+          "transaction_cpu_ms": [
+            0.19,
+            0.12,
+            85.1,
+            96.89
+          ],
+          "slowest_pair_ms": 3.27
+        }
+      }
+    ],
+    "pulse_reports": [
+      {
+        "legacy": {
+          "pulses": 32,
+          "changed_rows": 64,
+          "invalidated_samples": 32,
+          "wall_ms": 38.612,
+          "max_ms": 1.48
+        },
+        "process_and_commit": {
+          "pulses": 32,
+          "changed_rows": 11,
+          "invalidated_samples": 11,
+          "wall_ms": 10.208,
+          "max_ms": 1.669
+        }
+      }
+    ],
+    "live_pulse": true,
+    "maxrss_kib": 109332
+  }
+}

@@ -375,19 +375,30 @@ class Git:
                     raise
                 raise GitError("BLOCKED") from None
 
+    def config_identity(self):
+        fd = open_path(self.repo.common / "config")
+        try:
+            st = os.fstat(fd)
+            return st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns
+        finally:
+            os.close(fd)
+
+    def load_config(self):
+        config = self.repo.common / "config"
+        raw = self.invoke(
+            [
+                "config",
+                "--file",
+                "/git-config",
+                "--null",
+                "--no-includes",
+                "--list",
+            ],
+            mounts=((config, "/git-config"),),
+        )
+        self.settings, self.remotes = local_config(raw)
+
     def git(self, *args, data=None, limit=LIMIT):
         if self.settings is None:
-            config = self.repo.common / "config"
-            raw = self.invoke(
-                [
-                    "config",
-                    "--file",
-                    "/git-config",
-                    "--null",
-                    "--no-includes",
-                    "--list",
-                ],
-                mounts=((config, "/git-config"),),
-            )
-            self.settings, self.remotes = local_config(raw)
+            self.load_config()
         return self.invoke(args, self.settings, data=data, limit=limit)

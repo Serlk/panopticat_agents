@@ -32,5 +32,12 @@ if Path.cwd() == Path("/work") and Path("/inside.py").is_file():
     assert not Path("skills/codex").exists() and not Path("skills/kimi").exists()
 else:
     assert len(list(Path("skills/kimi").glob("*/SKILL.md"))) == 11
-    assert len(list(Path("skills/codex").glob("*/SKILL.md"))) == 5
+    assert {p.parent.name for p in Path("skills/codex").glob("*/SKILL.md")} == {
+        "kimi-integration",
+        "kimi-orchestrator",
+        "kimi-parallel",
+        "kimi-reviewer",
+        "kimi-token-optimizer",
+        "project-coordination",
+    }
 print("Parsed source, verified launch and policy invariants")

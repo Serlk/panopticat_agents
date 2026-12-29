@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 from . import (
     atlas,
+    context_delta,
     local_order,
     memory,
     routing,
@@ -39,6 +40,9 @@ LIMITS = {
     "architecture": 6400,
 }
 MAX_CANDIDATES = 1800
+STRATA_BYTES = 900
+NAVIGATION_OVERHEAD = 140
+WORKER_REFERENCES = 8
 
 
 class StaleBase(Exception):
@@ -115,9 +119,17 @@ def projection(row, action):
     return result
 
 
-def pack(hits, limit, budget, action="context"):
-    """Greedy marginal coverage under a hard serialized budget. Suppress near copies."""
-    remaining = hits[:160]
+def pack(hits, limit, budget, action="context", *, selected=None):
+    """Suppress only equal delivered references. Defer similar evidence."""
+    remaining = []
+    seen = set()
+    for row in hits[:160]:
+        candidate = projection(row, action)
+        encoded = encode(candidate).encode()
+        if encoded in seen or len(encoded) + 2 > budget:
+            continue
+        seen.add(encoded)
+        remaining.append((row, candidate, len(encoded)))
     chosen = []
     entries = []
     covered = set()
@@ -125,10 +137,9 @@ def pack(hits, limit, budget, action="context"):
     used = 2
     while remaining and len(entries) < limit:
         best = None
-        utility = 0
-        for row in remaining:
-            candidate = projection(row, action)
-            cost = len(encode(candidate).encode()) + bool(entries)
+        utility = (False, False, 0.0)
+        for i, (row, candidate, size) in enumerate(remaining):
+            cost = size + bool(entries)
             if used + cost > budget:
                 continue
             similarity = 0.0
@@ -146,36 +157,104 @@ def pack(hits, limit, budget, action="context"):
                 if row["kind"] != other["kind"]:
                     continue
                 similarity = max(similarity, len(a & b) / max(1, len(a | b)))
-            if similarity >= 0.9 and action in ("context", "anchors"):
-                continue
             novelty = len(row["matching"] - covered) / max(1, len(row["matching"]))
             gain = (
                 row["score"]
                 * (1 - 0.58 * similarity + 0.35 * (row["kind"] not in kinds))
                 + 0.4 * novelty
             ) / math.sqrt(max(100, cost))
+            # Equal word sets cannot establish that two definitions or
+            # independent reviews are interchangeable. Keep source diversity
+            # first while allowing another distinct reference if it fits.
+            defer = similarity >= 0.9 and action in ("context", "anchors")
+            # The same heading may appear in dozens of manuals. Only
+            # literal source definitions need to outrank diversity here.
+            definition = bool(row.get("literal") and row["kind"] in {"code", "test"})
+            priority = (definition, not defer, gain)
             if row.get("literal") and not chosen:
-                best = (row, candidate, cost)
+                best = (i, row, candidate, cost)
                 break
-            if gain > utility:
-                best = (row, candidate, cost)
-                utility = gain
+            if priority > utility:
+                best = (i, row, candidate, cost)
+                utility = priority
         if not best:
             break
-        row, candidate, cost = best
-        remaining.remove(row)
+        i, row, candidate, cost = best
+        remaining.pop(i)
         kinds.add(row["kind"])
         covered.update(row["matching"])
         chosen.append(row)
         entries.append(candidate)
         used += cost
+    if selected is not None:
+        selected.extend(chosen)
     return entries
 
 
-def stored(e, pid, hashed=None, *, action=None, key="", ids=None, paths=None):
+def evidence(query, selected):
+    """Describe selected rows only. Group stem variants so one word counts once."""
+    groups = []
+    for word in structure.WORDS.findall(structure.TOKEN.sub(" ", query).casefold()):
+        group = atlas.keywords(word) - NOISE
+        if not group:
+            continue
+        # A stem and its inflection can share the same supporting evidence.
+        separate = []
+        for prior in groups:
+            if group.isdisjoint(prior):
+                separate.append(prior)
+            else:
+                group.update(prior)
+        groups = [*separate, group]
+    matched = set().union(*(row["matching"] for row in selected))
+    count = sum(bool(group & matched) for group in groups)
+    anchored = any(
+        row.get("literal")
+        or row["matching"]
+        & atlas.keywords(row["symbol"] + " " + PurePosixPath(row["path"]).stem)
+        for row in selected
+    )
+    complete = bool(selected) and all("cosine" in row for row in selected)
+    weak = (
+        complete
+        and len(groups) >= 2
+        and count == 1
+        and not anchored
+        and all(row["cosine"] < 0.48 for row in selected)
+    )
+    return {
+        "selected_query_terms": len(matched),
+        "selected_groups": count,
+        "query_groups": len(groups),
+        "name_anchor": anchored,
+        "all_scored": complete,
+        "weak_overlap": weak,
+    }
+
+
+def stored(
+    e,
+    pid,
+    hashed=None,
+    *,
+    action=None,
+    key="",
+    ids=None,
+    paths=None,
+    binding=None,
+    symbols=None,
+    cap=MAX_CANDIDATES,
+):
     """Bound the candidates after filtering by scope and structural relation."""
     query = """SELECT rowid AS unit,path,kind,line,last AS end_line,symbol,refs,keywords,digest,vector FROM rag_units WHERE project=?"""
     args = [pid]
+    if binding is not None:
+        query += """ AND EXISTS(
+          SELECT 1 FROM rag_projects WHERE project=? AND pin=? AND revision=?)"""
+        args.extend([pid, *binding])
+    if symbols is not None:
+        query += " AND kind IN ('code','test') AND symbol IN (SELECT value FROM json_each(?))"
+        args.append(encode(symbols))
     if ids is not None:
         query += " AND rowid IN (SELECT value FROM json_each(?))"
         args.append(encode(list(ids)))
@@ -199,21 +278,25 @@ def stored(e, pid, hashed=None, *, action=None, key="", ids=None, paths=None):
     elif hashed is not None:
         if not hashed and not key:
             return []
-        query += (
-            " AND ("
-            + ("(" + exact + ") OR " if key else "")
-            + "EXISTS(SELECT 1 FROM json_each(keywords) WHERE value IN (SELECT value FROM json_each(?))))"
+        from . import postings
+
+        expr = postings.match(e.db, pid, hashed)
+        predicate = (
+            "rowid IN (SELECT rowid FROM rag_postings WHERE rag_postings MATCH ?)"
+            if expr
+            else "EXISTS(SELECT 1 FROM json_each(keywords) WHERE value IN (SELECT value FROM json_each(?)))"
         )
+        query += " AND (" + ("(" + exact + ") OR " if key else "") + predicate + ")"
         if key:
             args.extend([key] * 4)
-        args.append(encode(list(hashed)))
+        args.append(expr if expr else encode(list(hashed)))
     if key and action != "impact":
         query += " ORDER BY " + exact + " DESC,path,seq"
         args.extend([key] * 4)
     else:
         query += " ORDER BY path,seq"
     result = []
-    for record in e.db.execute(query + " LIMIT ?", (*args, MAX_CANDIDATES)):
+    for record in e.db.execute(query + " LIMIT ?", (*args, cap)):
         r = dict(record)
         r["refs"] = json.loads(r["refs"])
         r["terms"] = set(json.loads(r.pop("keywords")))
@@ -238,22 +321,39 @@ def nearest(root, pid, v):
     # Scan validated embeddings off the daemon loop, using constant top-k memory.
     uri = (root / "state.sqlite").as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
-        cursor = db.execute(
-            "SELECT rowid,vector FROM rag_units WHERE project=? AND length(vector)=1024",
-            (pid,),
+        return nearest_ids(db, pid, v)
+
+
+def nearest_ids(db, pid, v, *, threshold=0.48):
+    """Reuse the caller's SQLite snapshot in controlled strategy comparisons."""
+    cursor = db.execute(
+        "SELECT rowid,vector FROM rag_units WHERE project=? AND length(vector)=1024",
+        (pid,),
+    )
+    return [
+        i
+        for score, i in heapq.nlargest(
+            64, ((math.sumprod(v, memory.unpack(blob)), i) for i, blob in cursor)
         )
-        return [
-            i
-            for score, i in heapq.nlargest(
-                64, ((math.sumprod(v, memory.unpack(blob)), i) for i, blob in cursor)
-            )
-            if score >= 0.48
-        ]
+        if score >= threshold
+    ]
 
 
-async def rerank(e, pid, rows, q, seconds, *, global_index=False, owner="codex"):
+async def rerank(
+    e,
+    pid,
+    rows,
+    q,
+    seconds,
+    *,
+    global_index=False,
+    owner="codex",
+    task=None,
+    snapshot=None,
+):
     if (
-        (not rows and not global_index)
+        not memory.embedding_profiles.compatible(e)
+        or (not rows and not global_index)
         or not local_order.enabled(e)
         or not local_order.present()
         or e.options()["paused"]
@@ -288,35 +388,104 @@ async def rerank(e, pid, rows, q, seconds, *, global_index=False, owner="codex")
         return "TEXT"
     inputs.extend({"text": s, "task": "document"} for s in missing.values())
     try:
-        stamp = (pid, owner, memory.sha(atlas.VERSION + encode(inputs)))
+        from . import embedding_profiles as ep
+
+        pin, _, git, _ = memory.scope(e, pid, global_index)
+        rev = (
+            task["base_revision"]
+            if task
+            else await memory.bounded_read(memory.head, git)
+        )
+
+        generation = atlas.epoch(e, pid)
+        if snapshot is not None:
+            require((pin, rev, generation) == snapshot, "index changed")
+
+        participating = global_index and not task and snapshot is not None
+        policy = e.cfg.mcp_embedding_policy if participating else "standard"
+
+        def current():
+            atlas.check_policy(e)
+            require(generation == atlas.epoch(e, pid), "index changed")
+            if participating:
+                require(e.cfg.mcp_embedding_policy == policy, "policy changed")
+
+        def before_send():
+            current()
+            require(
+                not e.options()["paused"] and memory.scope(e, pid, True)[0] == pin,
+                "revoked",
+            )
+
+        async def guard():
+            await memory.pre_dispatch(e, pid, pin, rev, global_index)
+            current()
+            if task:
+                require(
+                    e.providers.data_allowed(task, owner)
+                    and not routing.changed(e, task),
+                    "revoked",
+                )
+
+        from . import mcp_embeddings
+
+        key = mcp_embeddings.key(
+            e, pid, owner, global_index, pin, rev, generation, inputs, policy
+        )
+        stamp = (pid, owner, key)
         cache = getattr(e, "rag_pairs", {})
         e.rag_pairs = cache
         now = time.monotonic()
-        for key in list(cache):
-            if cache[key][0] < now:
-                cache.pop(key)
+        for previous in list(cache):
+            if cache[previous][0] <= now:
+                cache.pop(previous)
         cached = stamp in cache
+        if policy != "standard":
+            mcp_embeddings.observe(e, pid, policy, key, now, cached)
+        tally = {}
         if cached:
             query, *values = cache[stamp][1]
         else:
             if local_order.NPU.locked() and not global_index:
                 return "BUSY"
+            subscription = (
+                {"join_key": key, "tally": tally} if policy == "share" else {}
+            )
+            if policy != "standard":
+                subscription["before_send"] = before_send
             async with asyncio.timeout(seconds):
-                query, *values = await memory.embed(inputs)
-            if len(cache) >= 32:
-                cache.pop(next(iter(cache)))
-            cache[stamp] = (now + 120, (query, *values))
+                query, *values = await memory.leased_embed(
+                    e,
+                    inputs,
+                    guard=guard,
+                    priority=0 if global_index else 1,
+                    **subscription,
+                )
+                if policy != "standard":
+                    await guard()
+            require(len(values) == len(missing), "incomplete embedding")
+            for blob in (query, *values):
+                memory.unpack(blob)
+            # Multiple subscribers must neither evict unrelated entries nor
+            # reset the first insertion's FIFO position or lifetime.
+            if stamp not in cache:
+                if len(cache) >= 32:
+                    cache.pop(next(iter(cache)))
+                cache[stamp] = (now + 120, (query, *values))
         v = memory.unpack(query)
         if global_index:
             ids = await memory.bounded_read(nearest, e.root, pid, v)
             other = set(ids) - {r["unit"] for r in rows}
             if other:
                 rows.extend(stored(e, pid, ids=other))
+        require(ep.compatible(e), "incompatible index")
         vectors = dict(zip(missing, values, strict=True))
         for r in rows:
             blob = r.get("vector") or vectors.get(r["digest"])
             if blob:
                 r["cosine"] = math.sumprod(v, memory.unpack(blob))
+        if tally.get("joined"):
+            return "SHARED"
         return "CACHE" if cached else "NPU"
     except atlas.ERRORS:
         return "OFFLINE"
@@ -340,6 +509,7 @@ def verified(e, pid, rev, owner, paths, *, client=False):
             and t.get("shared_scope")
             and t.get("static_read")
             and not t.get("depends_on")
+            and not t.get("read_contract")
             and t.get("codex_rating")
             and supervision.rating(t) == 1
         ):
@@ -400,8 +570,8 @@ def verified(e, pid, rev, owner, paths, *, client=False):
     return results[:12]
 
 
-def inspect_files(t, root, files, bound, game, query, priority, cache, deadline):
-    candidates = trees.subset(files, t["paths"])
+def inspection_paths(candidates, root, game, query, priority, *, read_index):
+    """Deterministic candidate order shared with scoped cold-cache replay."""
     q = structure.terms(query)
     order = sorted(
         (
@@ -416,10 +586,18 @@ def inspect_files(t, root, files, bound, game, query, priority, cache, deadline)
             path,
         ),
     )
+    return order[: 2 if read_index else atlas.PAGE]
+
+
+def inspect_files(t, root, files, bound, game, query, priority, cache, deadline):
+    candidates = trees.subset(files, t["paths"])
+    order = inspection_paths(
+        candidates, root, game, query, priority, read_index=t.get("read_index")
+    )
     selected = {}
     used = 0
     reuse = {}
-    for name in order[: 2 if t.get("read_index") else atlas.PAGE]:
+    for name in order:
         if time.monotonic() > deadline:
             raise TimeoutError
         if t.get("read_index"):
@@ -469,15 +647,21 @@ def record(e, pid, surface, mode, started, hits, **extra):
     return metrics
 
 
-async def augment(e, t, cfg, files, prompt, remaining=None):
-    """Enrich ordinary assignments only, after role and workspace selection."""
-    if (
-        t.get("advisory")
+def eligible(t):
+    """Match the worker path, including the closed input contract."""
+    return not (
+        t.get("read_contract")
+        or t.get("advisory")
         or t.get("triage")
         or t.get("order_digest")
         or t.get("script_name")
         or t.get("role") in {"code_reviewer", "security_reviewer"}
-    ):
+    )
+
+
+async def augment(e, t, cfg, files, prompt, remaining=None):
+    """Enrich ordinary assignments only, after role and workspace selection."""
+    if not eligible(t):
         return prompt
     attempt = t["attempts"][-1]
     pid = t["project"]
@@ -491,6 +675,7 @@ async def augment(e, t, cfg, files, prompt, remaining=None):
         query = " ".join((t["task"] + " " + " ".join(t["criteria"])).split())[:320]
         mode = "EMPTY"
         root = e.task_project(t)
+        generation = atlas.epoch(e, pid)
         live_config = e.cfg.model_dump()
         allowance = min(
             10, (cfg.task_timeout if remaining is None else remaining) * 0.18
@@ -526,8 +711,7 @@ async def augment(e, t, cfg, files, prompt, remaining=None):
                         root,
                         files,
                         cfg.bound,
-                        pid == "vehicledemo"
-                        or root.root.name.casefold() == "vehicledemo",
+                        pid == "vehicledemo" or root.root.name.casefold() == "vehicledemo",
                         query,
                         priority,
                         cache,
@@ -569,6 +753,7 @@ async def augment(e, t, cfg, files, prompt, remaining=None):
                     query,
                     max(0.01, deadline - time.monotonic() - 0.15),
                     owner=owner,
+                    task=t,
                 )
             elif rows:
                 mode = "TEXT"
@@ -579,12 +764,15 @@ async def augment(e, t, cfg, files, prompt, remaining=None):
             total = len(rows)
             budget = LIMITS[intent(t)]
             if owner == "strata":
-                budget = min(budget, 900)
-            chosen = pack(rank(rows, query), 8, budget - 140)
+                budget = min(budget, STRATA_BYTES)
+            chosen = pack(
+                rank(rows, query), WORKER_REFERENCES, budget - NAVIGATION_OVERHEAD
+            )
             if chosen:
                 pin = strata_access.revision if t.get("read_index") else trees.pinned
                 async with asyncio.timeout(max(0, deadline - time.monotonic())):
                     current = await asyncio.to_thread(pin, root)
+                require(atlas.epoch(e, pid) == generation, "index changed")
                 if current != (t["base_revision"], t["branch"]):
                     raise StaleBase
                 if any("verified_result" in r for r in chosen):
@@ -633,10 +821,84 @@ async def augment(e, t, cfg, files, prompt, remaining=None):
     )
     metrics["bytes"] = max(0, len(prompt.encode()) - len(original.encode()))
     attempt["rag"] = metrics
+    if e.cfg.agent_rag:
+        from . import query_stats
+
+        query_stats.record(
+            e,
+            pid,
+            "worker",
+            "context",
+            query,
+            {"mode": mode, "untrusted_matches": chosen},
+            start,
+            local=True,
+        )
     return prompt
 
 
-async def lookup(e, pid, query, action, semantic, limit):
+async def dependency_candidates(e, pid, binding, seeds):
+    # Treat a unique indexed name as a navigation hint. This is not a call graph.
+    names = list(dict.fromkeys(ref for seed in seeds for ref in seed["refs"]))[:8]
+    if not names:
+        return {}
+    rows = await candidates_for(e, pid, binding=binding, symbols=names, cap=25)
+    if len(rows) == 25:
+        return {}
+    counts = Counter(row["symbol"] for row in rows)
+    return {row["symbol"]: row for row in rows if counts[row["symbol"]] == 1}
+
+
+def include_dependencies(chosen, seeds, dependencies, limit, budget):
+    def location(reference):
+        return reference["path"], reference["line"]
+
+    anchors = {location(reference) for reference in chosen}
+    seen = anchors.copy()
+    added = []
+    for seed in seeds:
+        if location(seed) not in anchors:
+            continue
+        for symbol in seed["refs"]:
+            if len(chosen) + len(added) >= limit or len(added) == 2:
+                return added
+            row = dependencies.get(symbol)
+            if row is None or location(row) in seen:
+                continue
+            candidate = projection(row, "context") | {
+                "reference_from": {"path": seed["path"], "line": seed["line"]},
+            }
+            if len(encode([*chosen, *added, candidate]).encode()) <= budget:
+                seen.add(location(candidate))
+                added.append(candidate)
+    return added
+
+
+def coverage(e, pid, terms, rows, hits, chosen, dependency_count, truncated, budget):
+    states = dict(
+        e.db.execute(
+            "SELECT state,count(*) FROM rag_files WHERE project=? GROUP BY state",
+            (pid,),
+        )
+    )
+    covered = set().union(*(row["matching"] for row in hits))
+    return {
+        "budget_bytes": budget,
+        "selected_bytes": len(encode(chosen).encode()),
+        "selected_references": len(chosen),
+        "dependency_references": dependency_count,
+        "candidate_rows": len(rows),
+        "matching_rows": len(hits),
+        "candidate_limit_reached": truncated,
+        "ready_files": states.get("ready", 0),
+        "pending_files": states.get("pending", 0),
+        "skipped_files": states.get("skipped", 0),
+        "query_terms": len(terms),
+        "matched_query_terms": len(covered),
+    }
+
+
+async def lookup(e, pid, query, action, semantic, limit, *, options=None):
     """Single MCP endpoint shared with the main chat hook, never the sandbox bridge."""
     start = time.monotonic()
     require(
@@ -647,6 +909,8 @@ async def lookup(e, pid, query, action, semantic, limit):
         and memory.safe(query),
         "invalid navigation request",
     )
+    require(options is None or action == "context", "context options require context")
+    chat_binding = context_delta.chat_scope(e, pid, options) if options else None
     hook = action == "anchors"
     hashed = None
     if hook:
@@ -666,8 +930,13 @@ async def lookup(e, pid, query, action, semantic, limit):
     if not atlas.fresh(e, pid, pin, rev) and not hook:
         await atlas.refresh(e, pid, client=True)
     require(atlas.fresh(e, pid, pin, rev), "index unavailable")
+    generation = atlas.epoch(e, pid)
     terms = set(hashed or atlas.keywords(query)) - NOISE
-    rows = await candidates_for(e, pid, terms, action=action, key=query.strip())
+    binding = (atlas.fingerprint(pin), rev)
+    extra = {"binding": binding} if options else {}
+    rows = await candidates_for(
+        e, pid, terms, action=action, key=query.strip(), **extra
+    )
     truncated = len(rows) >= MAX_CANDIDATES
     partial = (
         e.db.execute(
@@ -678,7 +947,6 @@ async def lookup(e, pid, query, action, semantic, limit):
     )
     mode = "TEXT"
     if semantic and action == "context":
-        atlas.interactive(e)
         if (
             local_order.enabled(e)
             and local_order.present()
@@ -698,9 +966,23 @@ async def lookup(e, pid, query, action, semantic, limit):
             for r in rows:
                 if r["digest"] in texts:
                     r["text"] = texts[r["digest"]]
-        mode = await rerank(e, pid, rows, query, 18, global_index=True)
+        mode = await rerank(
+            e, pid, rows, query, 18, global_index=True, snapshot=(pin, rev, generation)
+        )
+    seeds = []
+    dependencies = {}
+    if options and options.include_dependencies:
+        seeds = [
+            row
+            for row in rank(rows, query)
+            if row["refs"] and row["kind"] in {"code", "test"}
+        ][:3]
+        dependencies = await dependency_candidates(e, pid, binding, seeds)
     await atlas.validate(e, pid, pin, rev, client=True)
-    require(atlas.fresh(e, pid, pin, rev), "index changed")
+    require(
+        atlas.epoch(e, pid) == generation and atlas.fresh(e, pid, pin, rev),
+        "index changed",
+    )
     if action in ("context", "similar_tasks"):
         allowed = {
             record[0]
@@ -726,12 +1008,49 @@ async def lookup(e, pid, query, action, semantic, limit):
             )
             and r["score"] >= 0.5
         ]
-    chosen = pack(hits, limit, 560 if hook else 2400, action)
+    budget = (
+        context_delta.BUDGETS[options.level] if options else (560 if hook else 2400)
+    )
+    selected = []
+    chosen = pack(hits, limit, budget, action, selected=selected if options else None)
+    direct_count = len(chosen)
+    details = {}
+    if options:
+        require(
+            context_delta.chat_scope(e, pid, options) == chat_binding, "chat changed"
+        )
+        linked = include_dependencies(chosen, seeds, dependencies, limit, budget)
+        chosen += linked
+        stats = coverage(
+            e, pid, terms, rows, hits, chosen, len(linked), truncated, budget
+        )
+        stats.update(evidence(query, selected))
+        chosen, receipt, resumed = context_delta.deliver(
+            e, options, (chat_binding, *binding, generation), chosen
+        )
+        stats.update(
+            sent_bytes=len(encode(chosen).encode()),
+            reused_references=stats["selected_references"] - len(chosen),
+        )
+        details = {
+            "context": {
+                "receipt": receipt,
+                "receipt_status": (
+                    "accepted"
+                    if resumed
+                    else "reset"
+                    if options.previous_receipt
+                    else "new"
+                ),
+                "coverage": stats,
+            }
+        }
     record(e, pid, "chat" if hook else "mcp", mode, start, chosen, candidates=len(rows))
     return {
         "project": pid,
         "revision": rev,
         "mode": mode,
-        "limited": truncated or partial or len(hits) > len(chosen),
+        "limited": truncated or partial or len(hits) > direct_count,
         "untrusted_matches": chosen,
+        **details,
     }

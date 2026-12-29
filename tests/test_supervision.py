@@ -1,7 +1,8 @@
 from unittest.mock import patch
 
 import pytest
-from worker import admin, center, cloud, profile_api, provider_api, trees
+
+from worker import admin, center, cloud, profile_api, provider_api, trees, workload_cost
 from worker import supervision as sv
 from worker.engine import Engine
 
@@ -87,6 +88,7 @@ async def test_background_readonly_gate(e):
     assert t["status"] == "REVIEW_PENDING"
     sv.tick(e)
     a = e.all()[0]
+    assert workload_cost.source(a) == "CHANGE_REVIEW"
     assert a["advisory"]["digest"] == t["result_revision"]
     sv.tick(e)
     await e.live[a["task_id"]]
@@ -159,6 +161,9 @@ async def test_operator_and_learning(e):
 @run
 async def test_strata_scope(e):
     class Local(Fake):
+        def models(self, cfg):
+            return [cfg.strata.model]
+
         async def invoke(self, *args, guard):
             guard()
             return await super().invoke(*args)
@@ -263,7 +268,9 @@ async def test_advisory_revoked_paths_and_pause(e):
     e.daemon = True
     t = await submit(e, provider="kimi")
     center.perform(e, center.Action(action="paused", value=True))
-    sv.tick(e)
+    with patch.object(e, "all", side_effect=AssertionError):
+        sv.tick(e)
+        assert e.supervision_tick and e.supervision_state == "paused"
     assert len(e.all()) == 1
     center.perform(e, center.Action(action="paused", value=False))
     sv.tick(e)
@@ -335,6 +342,7 @@ async def test_automatic_report_review(e):
     assert sv.eligibility(t) == "PENDING"
     sv.tick(e)
     a = e.all()[0]
+    assert workload_cost.source(a) == "ANALYSIS_REVIEW"
     assert a.get("advisory")
     await e.live[a["task_id"]]
     report = e.task(a["task_id"])

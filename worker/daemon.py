@@ -7,12 +7,15 @@ import uvicorn
 
 from . import (
     atlas,
+    browser_hello,
+    codex_memory,
     discovery,
     git_center,
     knowledge_socket,
     limits,
     local_order,
     memory,
+    p100_auto,
     strata,
     strata_mode,
 )
@@ -53,17 +56,20 @@ async def main():
         async with (
             await listen(e, address()),
             knowledge_socket.optional(e),
+            browser_hello.optional(),
         ):
             tasks = [
                 asyncio.create_task(f())
                 for f in (
                     e.monitor,
+                    lambda: codex_memory.monitor(e),
                     lambda: heartbeat(e),
                     lambda: discovery.monitor(e),
                     lambda: git_center.monitor(e),
                     lambda: strata.monitor(e),
                     lambda: limits.monitor(e),
                     lambda: local_order.monitor(e),
+                    lambda: p100_auto.monitor(e),
                     lambda: memory.monitor(e),
                     lambda: atlas.monitor(e),
                     lambda: atlas.encode_pending(e),

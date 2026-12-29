@@ -34,7 +34,13 @@ def test_hierarchy(e):
     assert len(pf.templates()) >= 19
     for name in pf.templates():
         p = pf.Profile(schema_version=1, project_id="demo", project_type=name)
-        assert context.skill_catalog(e, p)["kimi"]
+        catalog = context.skill_catalog(e, p)
+        assert catalog["kimi"] and "project-coordination" not in catalog["kimi"]
+        assert "project-coordination" in catalog["codex"]
+        for agent in ("codex", "kimi"):
+            assert "project-coordination" not in context.selected(
+                e, p, "testing", ["project-coordination"], agent
+            )
     put(
         e,
         kind="infrastructure",

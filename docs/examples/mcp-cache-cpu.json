@@ -1,0 +1,387 @@
+{
+  "schema": 1,
+  "transport": "MCP in-memory / context standard",
+  "concurrency": 10,
+  "queue": "synthetic grouped",
+  "backend": "CPU TEXT",
+  "model": "embed-gemma:300m",
+  "version": "2b760c65cc3841ff54a027e21391994efb2314bc",
+  "space": "ae2e918f0948c9cc82b502989c27a369895577aa50e43f58d29a868006d5bbb6",
+  "normalizer": "NFC-v1",
+  "pairs": [
+    {
+      "cold": {
+        "n": 60,
+        "modes": {
+          "TEXT": 60
+        },
+        "empty": 15,
+        "relevant_at_5": 45,
+        "negative_with_hits": 0,
+        "stage_ms": {
+          "median": 110.9419,
+          "p95": 139.8485
+        },
+        "full_ms": {
+          "median": 141.0898,
+          "p95": 160.8409
+        },
+        "busy": 0,
+        "lease_wait_ms": 0,
+        "npu_packets": 0
+      },
+      "prime": {
+        "n": 60,
+        "modes": {
+          "TEXT": 60
+        },
+        "empty": 15,
+        "relevant_at_5": 45,
+        "negative_with_hits": 0,
+        "stage_ms": {
+          "median": 94.9436,
+          "p95": 141.8953
+        },
+        "full_ms": {
+          "median": 131.7942,
+          "p95": 164.8692
+        },
+        "busy": 0,
+        "lease_wait_ms": 0,
+        "npu_packets": 0
+      },
+      "warm": {
+        "n": 60,
+        "modes": {
+          "TEXT": 60
+        },
+        "empty": 15,
+        "relevant_at_5": 45,
+        "negative_with_hits": 0,
+        "stage_ms": {
+          "median": 128.363,
+          "p95": 151.7881
+        },
+        "full_ms": {
+          "median": 161.7083,
+          "p95": 175.7061
+        },
+        "busy": 0,
+        "lease_wait_ms": 0,
+        "npu_packets": 0
+      },
+      "first": "cold",
+      "threshold": false
+    },
+    {
+      "prime": {
+        "n": 60,
+        "modes": {
+          "TEXT": 60
+        },
+        "empty": 15,
+        "relevant_at_5": 45,
+        "negative_with_hits": 0,
+        "stage_ms": {
+          "median": 132.6128,
+          "p95": 148.4562
+        },
+        "full_ms": {
+          "median": 165.5904,
+          "p95": 176.0732
+        },
+        "busy": 0,
+        "lease_wait_ms": 0,
+        "npu_packets": 0
+      },
+      "warm": {
+        "n": 60,
+        "modes": {
+          "TEXT": 60
+        },
+        "empty": 15,
+        "relevant_at_5": 45,
+        "negative_with_hits": 0,
+        "stage_ms": {
+          "median": 112.9427,
+          "p95": 152.0226
+        },
+        "full_ms": {
+          "median": 154.6515,
+          "p95": 180.4972
+        },
+        "busy": 0,
+        "lease_wait_ms": 0,
+        "npu_packets": 0
+      },
+      "cold": {
+        "n": 60,
+        "modes": {
+          "TEXT": 60
+        },
+        "empty": 15,
+        "relevant_at_5": 45,
+        "negative_with_hits": 0,
+        "stage_ms": {
+          "median": 115.3139,
+          "p95": 140.5067
+        },
+        "full_ms": {
+          "median": 156.2629,
+          "p95": 169.3604
+        },
+        "busy": 0,
+        "lease_wait_ms": 0,
+        "npu_packets": 0
+      },
+      "first": "warm",
+      "threshold": false
+    },
+    {
+      "cold": {
+        "n": 60,
+        "modes": {
+          "TEXT": 60
+        },
+        "empty": 15,
+        "relevant_at_5": 45,
+        "negative_with_hits": 0,
+        "stage_ms": {
+          "median": 90.8445,
+          "p95": 142.2263
+        },
+        "full_ms": {
+          "median": 156.0684,
+          "p95": 168.9314
+        },
+        "busy": 0,
+        "lease_wait_ms": 0,
+        "npu_packets": 0
+      },
+      "prime": {
+        "n": 60,
+        "modes": {
+          "TEXT": 60
+        },
+        "empty": 15,
+        "relevant_at_5": 45,
+        "negative_with_hits": 0,
+        "stage_ms": {
+          "median": 127.3293,
+          "p95": 145.8932
+        },
+        "full_ms": {
+          "median": 164.5422,
+          "p95": 172.2761
+        },
+        "busy": 0,
+        "lease_wait_ms": 0,
+        "npu_packets": 0
+      },
+      "warm": {
+        "n": 60,
+        "modes": {
+          "TEXT": 60
+        },
+        "empty": 15,
+        "relevant_at_5": 45,
+        "negative_with_hits": 0,
+        "stage_ms": {
+          "median": 135.5886,
+          "p95": 151.1744
+        },
+        "full_ms": {
+          "median": 167.8357,
+          "p95": 179.166
+        },
+        "busy": 0,
+        "lease_wait_ms": 0,
+        "npu_packets": 0
+      },
+      "first": "cold",
+      "threshold": false
+    },
+    {
+      "prime": {
+        "n": 60,
+        "modes": {
+          "TEXT": 60
+        },
+        "empty": 15,
+        "relevant_at_5": 45,
+        "negative_with_hits": 0,
+        "stage_ms": {
+          "median": 142.8822,
+          "p95": 155.1218
+        },
+        "full_ms": {
+          "median": 166.6362,
+          "p95": 192.0639
+        },
+        "busy": 0,
+        "lease_wait_ms": 0,
+        "npu_packets": 0
+      },
+      "warm": {
+        "n": 60,
+        "modes": {
+          "TEXT": 60
+        },
+        "empty": 15,
+        "relevant_at_5": 45,
+        "negative_with_hits": 0,
+        "stage_ms": {
+          "median": 115.6499,
+          "p95": 151.4166
+        },
+        "full_ms": {
+          "median": 160.989,
+          "p95": 175.394
+        },
+        "busy": 0,
+        "lease_wait_ms": 0,
+        "npu_packets": 0
+      },
+      "cold": {
+        "n": 60,
+        "modes": {
+          "TEXT": 60
+        },
+        "empty": 15,
+        "relevant_at_5": 45,
+        "negative_with_hits": 0,
+        "stage_ms": {
+          "median": 115.4196,
+          "p95": 148.2286
+        },
+        "full_ms": {
+          "median": 142.7126,
+          "p95": 171.5865
+        },
+        "busy": 0,
+        "lease_wait_ms": 0,
+        "npu_packets": 0
+      },
+      "first": "warm",
+      "threshold": false
+    },
+    {
+      "cold": {
+        "n": 60,
+        "modes": {
+          "TEXT": 60
+        },
+        "empty": 15,
+        "relevant_at_5": 45,
+        "negative_with_hits": 0,
+        "stage_ms": {
+          "median": 133.5153,
+          "p95": 149.2773
+        },
+        "full_ms": {
+          "median": 163.0362,
+          "p95": 173.3665
+        },
+        "busy": 0,
+        "lease_wait_ms": 0,
+        "npu_packets": 0
+      },
+      "prime": {
+        "n": 60,
+        "modes": {
+          "TEXT": 60
+        },
+        "empty": 15,
+        "relevant_at_5": 45,
+        "negative_with_hits": 0,
+        "stage_ms": {
+          "median": 105.43,
+          "p95": 148.4821
+        },
+        "full_ms": {
+          "median": 151.8085,
+          "p95": 180.5374
+        },
+        "busy": 0,
+        "lease_wait_ms": 0,
+        "npu_packets": 0
+      },
+      "warm": {
+        "n": 60,
+        "modes": {
+          "TEXT": 60
+        },
+        "empty": 15,
+        "relevant_at_5": 45,
+        "negative_with_hits": 0,
+        "stage_ms": {
+          "median": 127.2909,
+          "p95": 147.3497
+        },
+        "full_ms": {
+          "median": 167.0949,
+          "p95": 182.1332
+        },
+        "busy": 0,
+        "lease_wait_ms": 0,
+        "npu_packets": 0
+      },
+      "first": "cold",
+      "threshold": false
+    }
+  ],
+  "capacity_changed": false,
+  "corpus": "e304c12aedc485704d2c8991e69fba9775444ad57bbed23dcf32bfebf71b15dd",
+  "revision": "4d46de9e3681b809580312497a99628695454b87",
+  "index": "structure-v1:memory-v3:256:2b760c65cc3841ff54a027e21391994efb2314bc",
+  "epoch": 0,
+  "control": {
+    "n": 60,
+    "modes": {
+      "TEXT": 60
+    },
+    "empty": 15,
+    "relevant_at_5": 45,
+    "negative_with_hits": 0,
+    "stage_ms": {
+      "median": 95.9588,
+      "p95": 138.0237
+    },
+    "full_ms": {
+      "median": 147.3027,
+      "p95": 161.9705
+    },
+    "busy": 0,
+    "lease_wait_ms": 0,
+    "npu_packets": 0
+  },
+  "short_repeat": {
+    "n": 10,
+    "modes": {
+      "TEXT": 10
+    },
+    "empty": 2,
+    "relevant_at_5": 8,
+    "negative_with_hits": 0,
+    "stage_ms": {
+      "median": 131.2841,
+      "p95": 148.8558
+    },
+    "full_ms": {
+      "median": 166.4283,
+      "p95": 170.3089
+    },
+    "busy": 0,
+    "lease_wait_ms": 0,
+    "npu_packets": 0
+  },
+  "qualifying_pairs": 0,
+  "independent_review_candidate": false,
+  "status": "verified",
+  "client_peak_bytes": 102612992,
+  "npu_peak_bytes": null,
+  "peak_bound_bytes": 102612992,
+  "npu_packets": 0,
+  "busy": 0,
+  "lease_wait_ms": 0
+}

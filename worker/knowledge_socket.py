@@ -7,12 +7,13 @@ import socket
 import sqlite3
 import stat
 import struct
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from pydantic import Field, StrictBool
 
-from . import memory, registry
+from . import file_view, folder_index, memory, registry
 from .policy import Strict, load, require
 
 
@@ -30,13 +31,37 @@ def address():
     return Path("/run/user") / str(os.getuid()) / "panopticat-search.sock"
 
 
+def aliases(e):
+    # A shorthand must never shadow another project's stable ID or ambiguous name.
+    rows = list(e.db.execute("SELECT id,root FROM registry"))
+    used = {pid.casefold() for pid, _ in rows}
+    by_name = {}
+    for pid, root in rows:
+        name = Path(root).name.casefold()
+        if (
+            name in used
+            or not file_view.PROJECT_ID.fullmatch(name)
+            or not memory.safe(name)
+        ):
+            continue
+        by_name.setdefault(name, []).append(pid)
+    return {
+        name: ids[0]
+        for name, ids in by_name.items()
+        if len(ids) == 1 and folder_index.available(e, ids[0])
+    }
+
+
 def projects(e):
-    # No paths, descriptions, tasks, session IDs or provider settings.
+    # No absolute paths, descriptions, tasks, session IDs or provider settings.
+    yield from aliases(e)
     for (pid,) in e.db.execute(
         "SELECT id FROM registry WHERE archived=0 ORDER BY id LIMIT 512"
     ):
         try:
-            if registry.permit(e, pid):
+            if folder_index.available(e, pid):
+                yield pid
+            elif registry.permit(e, pid):
                 memory.scope(e, pid, False)
                 yield pid
         except (ValueError, KeyError, OSError, RuntimeError):
@@ -63,7 +88,11 @@ async def answer(e, data):
         }
     require(set(data) == {"version", "search"}, "invalid action")
     args = Lookup.model_validate(data["search"])
-    require(registry.permit(e, args.project), "unavailable")
+    pid = aliases(e).get(args.project.casefold(), args.project)
+    require(
+        folder_index.available(e, pid) or registry.permit(e, pid),
+        "unavailable",
+    )
     req = memory.Search(
         query=args.query,
         working=args.working,
@@ -72,7 +101,20 @@ async def answer(e, data):
         auto_answer=args.auto_answer,
         limit=8,
     )
-    report = await memory.search(e, args.project, req, launcher=True, auto=args.auto)
+    from . import query_stats
+
+    started = time.monotonic()
+    report = await memory.search(e, pid, req, launcher=True, auto=args.auto)
+    query_stats.record(
+        e,
+        pid,
+        "launcher",
+        req.action,
+        req.query,
+        report,
+        started,
+        local=req.working or bool(report.get("local_source")),
+    )
     # No commit subjects, nearby code, role-specific knowledge or agent output.
     hits = [
         {
@@ -100,7 +142,8 @@ async def answer(e, data):
         "local_stale": report["local_stale"],
         "project": args.project,
         "revision": report["revision"],
-        "mode": report["mode"],
+        # v1 readers use NPU as the semantic route, including reused embeddings.
+        "mode": "NPU" if report["mode"] == "CACHE" else report["mode"],
         "working": args.working,
         "limited": report["limited"],
         "hits": hits,

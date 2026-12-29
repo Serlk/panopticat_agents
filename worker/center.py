@@ -1,6 +1,7 @@
 """Loopback-only monitoring and a narrow, authenticated control plane."""
 
 import asyncio
+import copy
 import json
 import os
 import secrets
@@ -17,17 +18,23 @@ from pydantic import Field
 from . import (
     board,
     cloud,
+    delivery,
+    desktop_only,
     discovery,
     evidence,
     game_api,
     limits,
+    monitor_history,
     profile_api,
     profiles,
+    retained_analysis,
+    semantic_preflight,
     strata_access,
     supervision,
+    task_outputs,
     trees,
-    usage,
 )
+from . import usage as worker_usage
 from .admin import identity
 from .engine import Job, compact
 from .events import public, tag
@@ -90,6 +97,7 @@ class Access:
 
     def desktop_session(self):
         # Same-user socket only. Never accept a browser-supplied cookie or role.
+        self.desktop_generation()
         if self.sessions.get(self.desktop_cookie, {}).get("expires", 0) <= time.time():
             cookie = self.new()
             self.sessions[cookie].update(
@@ -116,6 +124,7 @@ class Access:
         cookie = secrets.token_urlsafe(32)
         self.sessions[cookie] = {
             "role": "pending",
+            "monitor_key": secrets.token_bytes(32),
             "code": secrets.token_hex(5),
             "expires": now + 180,
             "csrf": secrets.token_urlsafe(24),
@@ -189,6 +198,7 @@ def projects(records, cfg):
                 evidence=evidence.inspect(root),
                 branch=public(branch),
                 revision=head,
+                folder_candidate=not os.path.lexists(root / ".git") and not p,
                 strata_reason=snapshot_issue(root, head),
                 archived=bool(row["archived"]),
                 allowed=allowed,
@@ -272,6 +282,8 @@ def perform(e, a):
             t = e.task(a.id)
             require(
                 t["status"] in ("FAILED", "CANCELLED")
+                and not delivery.ambiguous(t)
+                and e.providers.stopped(t)
                 and t.get("base_hash") == t.get("result_revision")
                 and not t.get("retry_id")
                 and (
@@ -298,14 +310,15 @@ def perform(e, a):
                 and not t.get("order_digest"),
                 "controlled background task",
             )
-            replacement = e.submit(
+            e.submit(
                 job,
+                retry_of=t,
+                coord_owner=t.get("coord_owner"),
+                read_contract=t.get("read_contract"),
                 shared_scope=t.get("shared_scope", False),
                 allow_local_routing=bool(job.script_name),
                 chat_ref=t.get("chat_ref"),
             )
-            t["retry_id"] = replacement["task_id"]
-            e.save(t)
     else:
         raise ValueError("not allowed")
 
@@ -337,10 +350,7 @@ def view(t, cfg=None):
         "created": t["created"],
         "updated": t["updated"],
         "history": [h[:2] for h in t["history"]],
-        "attempts": [
-            {k: x[k] for k in ("at", "end", "provider", "reason") if k in x}
-            for x in t.get("attempts", [])[-12:]
-        ],
+        "attempts": [worker_usage.attempt_view(x) for x in t.get("attempts", [])[-12:]],
         "tests": [{"exit": x["exit"], "at": x["at"]} for x in t["tests"]],
         "priority": t.get("priority", 0),
         "artifacts": t.get("artifact_count", 0),
@@ -401,7 +411,7 @@ def unit_metrics(rows, previous):
     return result
 
 
-def strata_status(e):
+def strata_status(e, *, include_jobs=True):
     a = e.providers.adapters.get("strata")
     if a is None:
         return None
@@ -412,28 +422,53 @@ def strata_status(e):
         if not opts["enabled"]
         else "PAUSED"
         if opts["paused"] or opts["draining"]
+        else "AUTH_REQUIRED"
+        if a.health == "AUTH_REQUIRED" or state["reason"] == "auth"
         else state["state"]
         if state["state"] != "CLOSED"
         else a.probe(e.cfg)
     )
-    jobs = [j for j in e.all() if j.get("provider") == "strata"]
+    active, queued = monitor_history.strata_counts(e.all()) if include_jobs else (0, 0)
     return {
         "health": health,
-        "active": int(bool(getattr(a, "consulting", None)))
-        + sum(j["status"] == "RUNNING" and j["owner"] == "strata" for j in jobs),
-        "queued": sum(j["status"] in {"QUEUED", "WAITING_FOR_PROVIDER"} for j in jobs),
+        "active": int(bool(getattr(a, "consulting", None))) + active,
+        "queued": queued,
         "metrics": a.metrics if not a.node or not a.node.reason() else {},
         "node": a.node.projection() if a.node else None,
     }
 
 
+async def event_stream(e, request, entry, pos):
+    """Use local insertions as hints. Still reconcile external writers every 2s."""
+    while not await request.is_disconnected() and entry["expires"] > time.time():
+        # Subscribe before reading to cover writes while the heartbeat is sent.
+        wake = e.event_wake()
+        rows = [] if e.db.in_transaction else e.events(pos)
+        for row in rows:
+            if entry["expires"] <= time.time():
+                return
+            pos = row["event_id"]
+            if entry["role"] != "control" and row["event_type"].startswith("LAB_"):
+                yield f"id: {pos}\n\n"
+                continue
+            yield f"id: {pos}\ndata: {json.dumps(row)}\n\n"
+        if not rows:
+            yield ": heartbeat\n\n"
+            try:
+                async with asyncio.timeout(2):
+                    await wake.wait()
+            except TimeoutError:
+                pass
+
+
 def app_for(e, frontend=None, live=False):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     auth = Access()
-    e.pair = auth.pair
+    native = desktop_only.enabled()
+    e.pair = desktop_only.deny_pair if native else auth.pair
     e.desktop_session = auth.desktop_session
     e.desktop_generation = auth.desktop_generation
-    cached = [0, []]
+    refresh = monitor_history.Refresh(e.root)
     previous = {}
 
     @app.middleware("http")
@@ -458,7 +493,9 @@ def app_for(e, frontend=None, live=False):
                 return Response(status_code=413)
             if len(await r.body()) > 8192:
                 return Response(status_code=413)
-        response = await call_next(r)
+        response = desktop_only.guard(r, auth, COOKIE) if native else None
+        if response is None:
+            response = await call_next(r)
         response.headers.update(
             {
                 "Cache-Control": "no-store",
@@ -476,10 +513,11 @@ def app_for(e, frontend=None, live=False):
 
     @app.get("/health")
     async def health():
-        beat = e.db.execute(
-            "SELECT at FROM heartbeat ORDER BY at DESC LIMIT 1"
-        ).fetchone()
-        if live and (not beat or time.time() - beat[0] > 15):
+        beat = e.daemon_beat
+        now = time.monotonic()
+        if live and (
+            not beat or not 0 <= now - beat[1] <= 15 or not 0 <= now - beat[2] <= 15
+        ):
             raise HTTPException(503)
         return {"ok": True}
 
@@ -488,6 +526,8 @@ def app_for(e, frontend=None, live=False):
         cookie = r.cookies.get(COOKIE)
         entry = auth.sessions.get(cookie)
         if not entry or entry["expires"] < time.time():
+            if native:
+                raise HTTPException(403)
             cookie = auth.new()
             entry = auth.sessions[cookie]
             response.set_cookie(
@@ -507,34 +547,82 @@ def app_for(e, frontend=None, live=False):
     @app.get("/api/monitor")
     async def dashboard(r: Request):
         auth.check(r)
-        if live:
-            cfg = load()
-            require(cfg.state == e.root, "state changed")
-            e.cfg = cfg
-        now = time.time()
-        for pid, p in e.cfg.allowed_projects.items():
-            try:
-                e.register(p.root, pid)
-            except (ValueError, OSError):
-                pass
-        if now - cached[0] > 8:
-            records = []
-            for row in list(e.db.execute("SELECT * FROM registry")):
-                records.append(dict(row))
-            # Git metadata reads are bounded and kept off the worker event loop.
-            cached[:] = [now, await asyncio.to_thread(projects, records, e.cfg)]
+        async with refresh.admit():
+            viewer = auth.check(r)
+            current_config()
+            cfg = e.cfg.model_copy(deep=True)
+            generation = refresh.generation
+            for pid, p in cfg.allowed_projects.items():
+                try:
+                    e.register(p.root, pid)
+                except (ValueError, OSError):
+                    pass
+            records = monitor_history.records(e.db)
+            metadata = await refresh.project_rows(records, cfg, projects)
+            auth.check(r)
+            pins = retained_analysis.Grants() if viewer["role"] == "control" else None
+            live_fields = collect(metadata, pins)
+            if viewer["role"] == "control":
+                live_fields["draft_counts"] = handoffs.counts(e)
+            if (
+                viewer["role"] == "control"
+                and cfg.agent_rag
+                and cfg.mcp_embedding_policy != "standard"
+            ):
+                from . import mcp_embeddings
+
+                live_fields["mcp_repeats"] = mcp_embeddings.report(
+                    e, live_fields["projects"]
+                )
+            state = (
+                getattr(e, "supervision_tick", None),
+                getattr(e, "supervision_state", "starting"),
+                getattr(e, "rag_state", "OBSERVING"),
+                getattr(e, "rag_meter_error", False),
+            )
+            grants = semantic_preflight.permissions(e, live_fields["projects"])
+            response = await monitor_history.offload(
+                monitor_history.render,
+                refresh.path,
+                refresh.pin,
+                cfg,
+                state,
+                viewer["role"] == "control",
+                live_fields,
+                view,
+                (viewer["monitor_key"], r.headers["x-worker-snapshot"])
+                if "x-worker-snapshot" in r.headers
+                else None,
+                pins,
+                grants,
+            )
+            # Do not deliver a completed observation after logout or policy reload.
+            auth.check(r)
+            current_config()
+            if (
+                generation != refresh.generation
+                or cfg != e.cfg
+                or records != monitor_history.records(e.db)
+                or grants != semantic_preflight.permissions(e, live_fields["projects"])
+                or (pins is not None and not pins.current(e))
+            ):
+                raise HTTPException(409, "monitor changed")
+            return response
+
+    def collect(metadata, pins):
         units = list(e.db.execute("SELECT unit,task,started FROM units"))
         mem = psutil.virtual_memory()
-        last = e.db.execute(
-            "SELECT at FROM heartbeat ORDER BY at DESC LIMIT 1"
-        ).fetchone()
+        last = e.daemon_beat
         readings = limits.snapshots(e)
-        listing = profile_api.list_projects(e, cached[1])
+        listing = profile_api.list_projects(e, metadata, activity=False, history=pins)
         for item in listing:
+            item["folder_index"] = bool(folder_index.granted(e, item["id"]))
             item["memory_allowed"] = bool(
                 not item["archived"]
                 and (
-                    item["allowed"] or item.get("cloud_reason") == "PROFILE_RESTRICTED"
+                    item["allowed"]
+                    or item.get("cloud_reason") == "PROFILE_RESTRICTED"
+                    or (item["folder_index"] and folder_index.available(e, item["id"]))
                 )
             )
             item["strata_allowed"] = bool(
@@ -551,25 +639,11 @@ def app_for(e, frontend=None, live=False):
                     item["map_status"] = state
         return {
             "projects": listing,
-            "strata": strata_status(e),
-            "codex_usage": usage.codex_usage(e),
-            "model_usage": usage.breakdown(e),
-            "worker_comparison": usage.comparison(e.all()),
-            "rag_usage": usage.rag_report(e, e.all()),
-            "supervision": supervision.status(e),
+            "strata": copy.deepcopy(strata_status(e, include_jobs=False)),
             "worker_limits": readings.get("codex_worker"),
             "codex_limits": readings.get("codex", {"at": 0, "windows": []}),
             "quota_refresh_seconds": e.cfg.quota_refresh_seconds,
             "kimi_snapshot": readings.get("kimi", {"at": 0, "windows": []}),
-            "tasks": board.project_tasks(
-                e, [view(t, e.cfg) for t in e.all() if not t.get("cleaned")]
-            ),
-            "request_events": dict(
-                e.db.execute(
-                    "SELECT event_type, COUNT(*) FROM events WHERE event_type IN ('TASK_STARTED','TURN_STARTED','TOOL_STARTED') GROUP BY event_type"
-                )
-            ),
-            "events": e.events(latest=True, limit=120),
             "breaker": e.availability(),
             "controls": e.options(),
             "max": e.cfg.max_parallel_tasks,
@@ -590,13 +664,31 @@ def app_for(e, frontend=None, live=False):
             require(cfg.state == e.root, "state changed")
             e.cfg = cfg
 
-    from . import file_view, git_center, memory, order, provider_api
+    from . import (
+        codex_memory,
+        file_view,
+        git_center,
+        handoffs,
+        memory,
+        order,
+        provider_api,
+    )
+
+    handoffs.mount(app, e, auth, current_config)
+    codex_memory.mount(app, e, auth, current_config)
 
     file_view.mount(app, e, auth, current_config)
     memory.mount(app, e, auth, current_config)
+    from . import folder_index, semantic
+
+    folder_index.mount(app, e, auth, current_config, refresh)
+    semantic.mount(app, e, auth, current_config)
     from . import vector_map
 
     vector_map.mount(app, e, auth, current_config)
+    from . import lab_api
+
+    lab_api.mount(app, e, auth, current_config)
 
     ready_limit = asyncio.Semaphore(2)
 
@@ -646,6 +738,10 @@ def app_for(e, frontend=None, live=False):
         async with ready_limit:
             return await asyncio.to_thread(inspect)
 
+    from . import mcp_experiment, rag_reference
+
+    rag_reference.mount(app, e, auth, current_config)
+    mcp_experiment.mount(app, e, auth, current_config)
     order.mount(app, e, auth, current_config)
 
     provider_api.mount(app, e, auth, current_config)
@@ -672,28 +768,23 @@ def app_for(e, frontend=None, live=False):
                 payload={"action": a.action},
             )
             raise HTTPException(409, "invalid profile or version") from None
-        cached[0] = 0
+        refresh.invalidate()
         return result
 
     @app.get("/api/output/{i}")
-    async def output(i: str, r: Request, index: int = -1):
+    async def output(
+        i: str, r: Request, index: int = -1, check: int | None = None, offset: int = 0
+    ):
         auth.check(r)
         current_config()
-        t = e.task(i)
-        if not (-1 <= index < t.get("artifact_count", 0)):
-            raise HTTPException(404)
-        path = e.folder(i) / ("check.log" if index == -1 else f"artifact-{index}.txt")
-        if (
-            not path.is_file()
-            or path.is_symlink()
-            or time.time() - path.stat().st_mtime > 86400 * e.cfg.log_retention
-        ):
-            raise HTTPException(404)
-        with path.open("rb") as f:
-            raw = f.read(4096).decode(errors="replace")
-        import re
-
-        return {"output": public(re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", raw))}
+        try:
+            page = task_outputs.read(e, i, index, check=check, offset=offset)
+            current_config()
+            task_outputs.authorized(e, i)
+        except (ValueError, OSError, TypeError, KeyError):
+            raise HTTPException(404) from None
+        auth.check(r)
+        return page
 
     @app.post("/api/review/{i}/acknowledge")
     async def acknowledge(i: str, r: Request, x: Acknowledgement):
@@ -732,6 +823,11 @@ def app_for(e, frontend=None, live=False):
                 "criteria": [public(x) for x in t["criteria"]],
                 "history": [[h[0], h[1], public(h[2])] for h in t["history"]],
                 "claims": {k: public(v) for k, v in report["untrusted_claims"].items()},
+                **(
+                    {"p100_diagnostic": report["untrusted_p100_diagnostic"]}
+                    if "untrusted_p100_diagnostic" in report
+                    else {}
+                ),
                 "inspections": [
                     {
                         "at": entry["at"],
@@ -767,18 +863,9 @@ def app_for(e, frontend=None, live=False):
         entry = auth.check(r)
         start = int(r.headers.get("last-event-id", str(after)))
 
-        async def generate():
-            pos = start
-            while entry["expires"] > time.time() and not await r.is_disconnected():
-                rows = e.events(pos)
-                for row in rows:
-                    pos = row["event_id"]
-                    yield f"id: {pos}\ndata: {json.dumps(row)}\n\n"
-                if not rows:
-                    yield ": heartbeat\n\n"
-                    await asyncio.sleep(2)
-
-        return StreamingResponse(generate(), media_type="text/event-stream")
+        return StreamingResponse(
+            event_stream(e, r, entry, start), media_type="text/event-stream"
+        )
 
     @app.post("/api/control")
     async def control(a: Action, r: Request):
@@ -800,6 +887,7 @@ def app_for(e, frontend=None, live=False):
             elif a.action == "logout":
                 if session is auth.sessions.get(auth.desktop_cookie):
                     auth.desktop_cookie = None
+                    auth.generation = secrets.token_hex(16)
                 session["expires"] = 0
             else:
                 perform(e, a)
@@ -816,7 +904,7 @@ def app_for(e, frontend=None, live=False):
             source="web",
             payload={"action": a.action, "target": tag(a.id)},
         )
-        cached[0] = 0
+        refresh.invalidate()
         return {"ok": True}
 
     if frontend and frontend.is_dir():

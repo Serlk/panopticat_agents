@@ -9,8 +9,19 @@ import subprocess
 import time
 from pathlib import PurePosixPath
 
-from . import file_view, git_safe, local_order, memory, registry, structure
+from . import (
+    embedding_profiles,
+    file_view,
+    folder_index,
+    git_safe,
+    lab_workloads,
+    local_order,
+    memory,
+    registry,
+    structure,
+)
 from .policy import require
+from .store import contended
 
 PAGE = 64
 MAX_FILE = 512 * 1024
@@ -26,7 +37,9 @@ ERRORS = (
     sqlite3.Error,
     subprocess.SubprocessError,
 )
-SCHEMA = """
+SCHEMA = (
+    folder_index.SCHEMA
+    + """
 CREATE TABLE IF NOT EXISTS rag_projects(
  project TEXT PRIMARY KEY, pin TEXT NOT NULL, revision TEXT NOT NULL,
  checked REAL NOT NULL, total INTEGER NOT NULL, skipped INTEGER NOT NULL);
@@ -38,13 +51,26 @@ CREATE TABLE IF NOT EXISTS rag_units(
  project TEXT NOT NULL,path TEXT NOT NULL,seq INTEGER NOT NULL,kind TEXT NOT NULL,
  line INTEGER NOT NULL,last INTEGER NOT NULL,symbol TEXT NOT NULL,refs TEXT NOT NULL,
  keywords TEXT NOT NULL,digest TEXT NOT NULL,vector BLOB,PRIMARY KEY(project,path,seq));
-CREATE INDEX IF NOT EXISTS rag_pending ON rag_units(project) WHERE vector IS NULL;
+CREATE INDEX IF NOT EXISTS rag_embedding_order ON rag_units(
+ project,(kind='asset'),seq,
+ CASE kind WHEN 'architecture' THEN 0 WHEN 'decision' THEN 1 WHEN 'doc' THEN 2 ELSE 3 END
+) WHERE vector IS NULL;
 CREATE INDEX IF NOT EXISTS rag_totals ON rag_units(project,kind,length(vector));
 CREATE INDEX IF NOT EXISTS rag_digest ON rag_units(project,digest);
 """
+)
+
+
+def epoch(e, pid):
+    from .index_versions import alias
+
+    return alias(e.db, pid)[0]
 
 
 def clear(db, pid):
+    from .index_versions import invalidate
+
+    invalidate(db, pid)
     for table in ("rag_units", "rag_files", "rag_projects"):
         db.execute("DELETE FROM " + table + " WHERE project=?", (pid,))
 
@@ -60,6 +86,9 @@ def keywords(text):
 
 
 def manifest(git, rev, exclude, game):
+    if isinstance(git, folder_index.Snapshot):
+        require(git.head() == rev, "folder changed")
+        return {name: (oid, size) for name, oid, size in git.entries()}, git.skipped
     files = {}
     skipped = 0
     for name, oid, size in file_view.entries(git, exclude, game, rev):
@@ -85,6 +114,8 @@ def blobs(git, entries):
         and all(git_safe.HASH.fullmatch(oid) for _, oid, _ in entries),
         "invalid page",
     )
+    if isinstance(git, folder_index.Snapshot):
+        return {name: git.read(name, oid, n) for name, oid, n in entries}
     raw = git.git(
         "cat-file",
         "--batch",
@@ -171,22 +202,26 @@ def check_policy(e):
 
 
 async def validate(e, pid, pin, rev, client=False):
-    current, _, git, _ = memory.scope(e, pid, client)
+    current, _, git, _ = folder_index.source(e, pid, client)
     require(
         current == pin and await memory.bounded_read(memory.head, git) == rev,
         "stale revision",
     )
     check_policy(e)
-    require(memory.scope(e, pid, client)[0] == pin, "scope changed")
+    require(folder_index.source(e, pid, client)[0] == pin, "scope changed")
 
 
 def reconcile(e, pid, stamp, rev, entries, skipped):
     with e.transaction():
         last = e.db.execute(
-            "SELECT pin FROM rag_projects WHERE project=?", (pid,)
+            "SELECT pin,revision FROM rag_projects WHERE project=?", (pid,)
         ).fetchone()
         if not last or last[0] != stamp:
             clear(e.db, pid)
+        elif last[1] != rev:
+            from .index_versions import revision_changed
+
+            revision_changed(e, pid)
         old = {
             r[0]: r[1]
             for r in e.db.execute(
@@ -258,13 +293,14 @@ async def refresh(e, pid, *, client=False):
     pending[pid] = asyncio.Event()
     try:
         check_policy(e)
+        require(embedding_profiles.compatible(e), "incompatible index")
         return await refresh_page(e, pid, client)
     finally:
         pending.pop(pid).set()
 
 
 async def refresh_page(e, pid, client):
-    pin, _, git, game = memory.scope(e, pid, client)
+    pin, _, git, game = folder_index.source(e, pid, client)
     rev = await memory.bounded_read(memory.head, git)
     if not fresh(e, pid, pin, rev):
         entries, skipped = await memory.bounded_read(manifest, git, rev, pin[4], game)
@@ -334,24 +370,83 @@ def recover_labels(files, rows, active):
     return labels
 
 
-async def fill(e, pid):
+def next_batch(root, pid):
+    """Cover new files before deepening a file. Keep large scans off the daemon loop."""
+    from contextlib import closing
+
+    with closing(
+        sqlite3.connect(
+            (root / "state.sqlite").as_uri() + "?mode=ro", uri=True, timeout=0.5
+        )
+    ) as db:
+        db.row_factory = sqlite3.Row
+        return db.execute(
+            """WITH batch AS MATERIALIZED (
+        SELECT u.project,u.path,u.digest,u.line,u.last AS end_line,u.symbol,u.refs
+        FROM rag_units u INDEXED BY rag_embedding_order
+        WHERE u.project=? AND u.vector IS NULL
+        ORDER BY (u.kind='asset'),u.seq,
+          CASE u.kind WHEN 'architecture' THEN 0 WHEN 'decision' THEN 1 WHEN 'doc' THEN 2 ELSE 3 END,
+          u.rowid LIMIT ?)
+        SELECT b.path,f.oid,f.size,b.digest,b.line,b.end_line,b.symbol,b.refs
+        FROM batch b CROSS JOIN rag_files f USING(project,path)
+        WHERE f.state='ready'""",
+            (pid, memory.BATCH),
+        ).fetchall()
+
+
+async def fill(e, pid, *, background=False):
     """Recreate only the next unembedded page, then commit if the binding still holds."""
     if (
-        not local_order.enabled(e)
+        not embedding_profiles.compatible(e)
+        or not local_order.enabled(e)
         or local_order.NPU.locked()
         or not local_order.present()
         or e.options()["paused"]
     ):
         return 0
-    pin, _, git, _ = memory.scope(e, pid, False)
+    pin, _, git, _ = folder_index.source(e, pid, False)
     rev = await memory.bounded_read(memory.head, git)
     if not fresh(e, pid, pin, rev):
         return 0
-    rows = e.db.execute(
-        """SELECT u.path,f.oid,f.size,u.digest,u.line,u.last AS end_line,u.symbol,u.refs FROM rag_units u JOIN rag_files f USING(project,path)
-       WHERE u.project=? AND u.vector IS NULL ORDER BY u.rowid LIMIT ?""",
-        (pid, memory.BATCH),
-    ).fetchall()
+    from . import index_versions as versions
+
+    generation = epoch(e, pid)
+    pending = versions.trial(e.db, pid)
+    if pending and not versions.expire(e, pid, pending):
+        if pending["state"] == "BUILDING":
+            try:
+                return await versions.advance(
+                    e, pid, pending, pin, rev, git, background=background
+                )
+            except lab_workloads.Busy:
+                return 0
+            except ERRORS as exc:
+                # Only contention is retryable. An integrity failure must
+                # still invalidate the build with its normal audit event.
+                if isinstance(exc, sqlite3.Error) and contended(exc):
+                    return 0
+                with versions.immediate(e):
+                    if (
+                        epoch(e, pid) == generation
+                        and versions.trial(e.db, pid) == pending
+                    ):
+                        e.db.execute(
+                            "UPDATE atlas_trial SET state='FAILED' WHERE project=?",
+                            (pid,),
+                        )
+                        versions.emit(
+                            e,
+                            pid,
+                            pending | {"state": "FAILED"},
+                            "INDEX_VALIDATION_FAILED",
+                        )
+                raise
+        if pending["state"] in ("READY", "EVALUATED", "ACTIVE"):
+            return 0
+    generation = epoch(e, pid)
+    rows = await memory.bounded_read(next_batch, e.root, pid)
+    require(epoch(e, pid) == generation and fresh(e, pid, pin, rev), "stale batch")
     if not rows:
         return 0
     page = page_of(dict.fromkeys((r[0], r[1], r[2]) for r in rows))
@@ -361,20 +456,39 @@ async def fill(e, pid):
     } - labels.keys()
     if missing:
         await validate(e, pid, pin, rev)
-        with e.transaction():
+        require(epoch(e, pid) == generation, "index switched")
+        with versions.immediate(e):
             e.db.executemany(
                 "UPDATE rag_units SET vector=X'' WHERE project=? AND digest=? AND vector IS NULL",
                 ((pid, d) for d in missing),
             )
     if not labels or local_order.NPU.locked():
         return 0
+
+    async def guard():
+        await memory.pre_dispatch(e, pid, pin, rev, False)
+        check_policy(e)
+        require(
+            epoch(e, pid) == generation and fresh(e, pid, pin, rev), "index switched"
+        )
+        if background and not idle(e):
+            raise lab_workloads.Busy()
+
     async with asyncio.timeout(35):
-        vectors = await memory.embed(
-            [{"text": text, "task": "document"} for text in labels.values()]
+        vectors = await memory.leased_embed(
+            e,
+            [{"text": text, "task": "document"} for text in labels.values()],
+            priority=2,
+            guard=guard,
         )
     await validate(e, pid, pin, rev)
-    require(fresh(e, pid, pin, rev), "stale embedding")
-    with e.transaction():
+    require(
+        epoch(e, pid) == generation
+        and embedding_profiles.compatible(e)
+        and fresh(e, pid, pin, rev),
+        "stale embedding",
+    )
+    with versions.immediate(e):
         e.db.executemany(
             "UPDATE rag_units SET vector=? WHERE project=? AND digest=?",
             ((v, pid, d) for d, v in zip(labels, vectors, strict=True)),
@@ -386,13 +500,20 @@ async def sweep(e):
     # A registered root is not permission. Reconcile one small page per turn.
     if e.options()["paused"]:
         return
+    from . import index_versions as versions
+
+    for (key,) in e.db.execute(
+        "SELECT project FROM atlas_trial WHERE state!='ACTIVE'"
+    ).fetchall():
+        versions.expire(e, key, versions.trial(e.db, key))
     order = getattr(e, "rag_due", {})
     e.rag_due = order
     now = time.monotonic()
     projects = [
         row[0]
         for row in e.db.execute(
-            "SELECT id FROM registry UNION SELECT project FROM rag_projects"
+            """SELECT id FROM registry UNION SELECT project FROM rag_projects
+            UNION SELECT 'folder:' || project FROM folder_grants"""
         )
     ]
     for pid in sorted(projects, key=lambda k: order.get(k, 0)):
@@ -400,11 +521,16 @@ async def sweep(e):
             continue
         order[pid] = now + 120
         try:
-            if not e.cfg.agent_rag or not registry.permit(e, pid):
+            if pid.startswith(folder_index.PREFIX):
+                project = pid.removeprefix(folder_index.PREFIX)
+                if not folder_index.available(e, project):
+                    folder_index.purge(e, project)
+                    continue
+            elif not e.cfg.agent_rag or not registry.permit(e, pid):
                 clear(e.db, pid)
                 continue
             try:
-                memory.scope(e, pid, False)
+                folder_index.source(e, pid, False)
             except ERRORS:
                 clear(e.db, pid)
                 continue
@@ -431,7 +557,7 @@ async def monitor(e):
 
 
 def interactive(e):
-    # Let an explicit search finish and leave room for follow-up searches.
+    # Only interactive encoder dispatches reserve time for follow-up searches.
     e.rag_idle_after = time.monotonic() + 25
 
 
@@ -441,34 +567,62 @@ def idle(e):
         or e.options()["paused"]
         or getattr(e, "live", {})
         or getattr(e, "memory_busy", set())
-        or time.monotonic() < getattr(e, "rag_idle_after", 0)
+        or not local_order.enabled(e)
+        or time.monotonic()
+        < max(getattr(e, "rag_idle_after", 0), getattr(e, "rag_encoder_retry", 0))
+        or any(
+            r.priority < 2 and not r.response.done()
+            for r in getattr(e, "semantic_queue", ())
+        )
         or not local_order.present()
         or local_order.NPU.locked()
+        or lab_workloads.reason(e, "NPU")
     )
 
 
+async def encode_turn(e, last, retry):
+    """One scheduling decision, with independent project failure deadlines."""
+    if not idle(e):
+        return 8
+    pending = {
+        p
+        for (p,) in e.db.execute(
+            """SELECT DISTINCT project FROM rag_units WHERE vector IS NULL AND project NOT IN
+                (SELECT project FROM atlas_trial WHERE state IN ('READY','EVALUATED','ACTIVE'))
+                UNION SELECT project FROM atlas_trial WHERE state='BUILDING'"""
+        )
+    }
+    start = time.monotonic()
+    for pid in last.keys() - pending:
+        last.pop(pid)
+        retry.pop(pid, None)
+    eligible = (pid for pid in pending if retry.get(pid, 0) <= start)
+    pid = min(eligible, key=lambda k: (last.get(k, 0), k), default=None)
+    if pid is None:
+        return 8
+    last[pid] = start
+    retry.pop(pid, None)
+    try:
+        await fill(e, pid, background=True)
+    except lab_workloads.Busy:
+        pass
+    except ERRORS as exc:
+        if not isinstance(exc, sqlite3.Error) or not contended(exc):
+            retry[pid] = time.monotonic() + 60
+    # Keep the hardware duty cycle even if a snapshot changed during encoding.
+    return max(8, 3 * (time.monotonic() - start))
+
+
 async def encode_pending(e):
-    last = {}
+    last, retry = {}, {}
     delay = 8
     while True:
         await asyncio.sleep(max(30 if local_order.battery() else 8, delay))
-        if not idle(e):
-            delay = 8
-            continue
-        pending = [
-            p
-            for (p,) in e.db.execute(
-                "SELECT DISTINCT project FROM rag_units WHERE vector IS NULL"
-            )
-        ]
-        if not pending:
-            continue
-        pid = min(pending, key=lambda k: last.get(k, 0))
-        last[pid] = time.monotonic()
-        start = time.monotonic()
         try:
-            await fill(e, pid)
-            # Back off in proportion to measured hardware time, even on AC.
-            delay = 3 * (time.monotonic() - start)
-        except ERRORS:
-            delay = 60
+            delay = await encode_turn(e, last, retry)
+        except sqlite3.OperationalError as exc:
+            # A transient lock while reading policy or enumerating projects
+            # must not terminate the daemon's supervised indexing loop.
+            if not contended(exc):
+                raise
+            delay = 8

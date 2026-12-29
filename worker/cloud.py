@@ -110,6 +110,38 @@ def bind(e, pid):
         return
 
 
+def exclusions(root, pid):
+    exclude = [
+        "*.sqlite",
+        "*.sqlite3",
+        "*.db",
+        "*.log",
+        "*.ovpn",
+        "*.vpn",
+        "*.p8",
+        "*.jks",
+        "*.pem",
+        "*.key",
+        "*.pfx",
+        "*.p12",
+        ".env*",
+        "*/.env*",
+        "*.kdbx",
+        "*credentials*",
+        "*secrets*",
+        "*id_rsa*",
+        "*id_ed25519*",
+        "*.zip",
+        "*.tar*",
+        "*.7z",
+        "*.rar",
+        "*.bak",
+    ]
+    if pid == "vehicledemo" or root.name.lower() == "vehicledemo":
+        exclude += ["game/assets/*", "docs/engine/*", "docs/ENGINE_MAP.md"]
+    return exclude
+
+
 def resolve(e, pid):
     explicit = e.cfg.allowed_projects.get(pid)
     if explicit:
@@ -119,34 +151,7 @@ def resolve(e, pid):
     try:
         root, pin = _root(e, pid)
         require(e.providers.read("cloud-root/" + pid) == pin, "unbound")
-        exclude = [
-            "*.sqlite",
-            "*.sqlite3",
-            "*.db",
-            "*.log",
-            "*.ovpn",
-            "*.vpn",
-            "*.p8",
-            "*.jks",
-            "*.pem",
-            "*.key",
-            "*.pfx",
-            "*.p12",
-            ".env*",
-            "*/.env*",
-            "*.kdbx",
-            "*credentials*",
-            "*secrets*",
-            "*id_rsa*",
-            "*id_ed25519*",
-            "*.zip",
-            "*.tar*",
-            "*.7z",
-            "*.rar",
-            "*.bak",
-        ]
-        if pid == "vehicledemo" or root.name.lower() == "vehicledemo":
-            exclude += ["game/assets/*", "docs/engine/*", "docs/ENGINE_MAP.md"]
+        exclude = exclusions(root, pid)
         providers = e.cfg.registered_cloud_providers
         if "linked" in pin:
             from . import profiles
@@ -208,7 +213,7 @@ def policy(e, pid):
     return resolve(e, pid)[0]
 
 
-def summary(e, pid, profile):
+def summary(e, pid, profile, *, history=None):
     from .admin import identity
 
     p, reason = resolve(e, pid)
@@ -234,6 +239,8 @@ def summary(e, pid, profile):
         if p
         else []
     )
+    if history is not None and p and names:
+        history.projects[pid] = p
     return {
         "allowed": bool(p and names),
         "providers": names,

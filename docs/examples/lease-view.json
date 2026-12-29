@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "transport": "WebKitGTK 4.1 + Xvfb / loopback / disposable WAL",
+  "device": "synthetic barrier",
+  "before": {
+    "cycles": 1,
+    "transitions": 3,
+    "time_ms": {
+      "median": 12003.87,
+      "p95_nearest_rank": 12005.28,
+      "max": 12005.28
+    },
+    "by_state_median_ms": {
+      "ACTIVE": 12001.98,
+      "VERIFYING": 12005.28,
+      "idle": 12003.87
+    },
+    "lab": {
+      "calls": 4,
+      "bytes": 9865,
+      "max_ms": 11.62
+    },
+    "nodes": {
+      "calls": 0,
+      "bytes": 0,
+      "max_ms": null
+    }
+  },
+  "after": {
+    "cycles": 15,
+    "transitions": 45,
+    "time_ms": {
+      "median": 2000.39,
+      "p95_nearest_rank": 2001.55,
+      "max": 2098.11
+    },
+    "by_state_median_ms": {
+      "ACTIVE": 1998.7,
+      "VERIFYING": 2000.61,
+      "idle": 2000.51
+    },
+    "lab": {
+      "calls": 8,
+      "bytes": 19394,
+      "max_ms": 15.85
+    },
+    "nodes": {
+      "calls": 46,
+      "bytes": 13163,
+      "max_ms": 1.41
+    }
+  }
+}

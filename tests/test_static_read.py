@@ -289,7 +289,8 @@ async def test_static_socket_blocks_shell(e):
 
     async def fake_run(cfg, sock, *args, **kwargs):
         async def send(payload):
-            reader, writer = await asyncio.open_unix_connection(str(sock))
+            with runtime.bind_address(sock) as address:
+                reader, writer = await asyncio.open_unix_connection(address)
             writer.write(json.dumps(payload).encode() + b"\n")
             await writer.drain()
             result = json.loads(await reader.readline())

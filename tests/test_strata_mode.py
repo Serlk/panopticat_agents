@@ -237,7 +237,7 @@ async def test_switch_drain_delay_reconnect_and_manual_pause(e):
         "status",
         "status",
         "check",
-        "ai",
+        "switch",
         "status",
         "status",
         "release",
@@ -252,19 +252,18 @@ async def test_switch_drain_delay_reconnect_and_manual_pause(e):
 
 @run
 async def test_uncertain_is_latched_and_errors_sanitized(e):
-    for i, err in enumerate(["busy", "low_free_vram", "offline"]):
-        node = make(e)
-        node.gate.exchange = AsyncMock()
+    node = make(e)
 
-        async def cli(action, err=err):
-            if action != "status":
-                raise sm.Refused(err)
-            return status()
+    async def lost(verb, op):
+        if verb == "switch":
+            raise sm.Refused("barrier_unknown")
 
-        with patch.object(sm, "command", side_effect=cli):
-            node.submit(change("gaming", str(i)))
-            await node.running
-            assert node.op["reason"] == (err if i < 2 else "verification_failed")
+    node.gate.exchange = lost
+    with patch.object(sm, "command", return_value=status()) as cli:
+        node.submit(change("gaming"))
+        await node.running
+        assert node.op["reason"] == "barrier_unknown"
+        cli.assert_awaited_once_with("status")
     assert node.blocked and make(e).blocked
     assert "private-diagnostics" not in json.dumps(e.events())
 
@@ -340,6 +339,11 @@ async def test_synthetic_mode_sequence(e):
             )
         return frames
 
+    async def switch(verb, op):
+        if verb == "switch":
+            await cmd(node.op["mode"])
+
+    node.gate.exchange = switch
     sequence = ["standby", "ai", "gaming", "ai", "auto"]
     with patch.object(sm, "command", side_effect=cmd):
         for i, action in enumerate(sequence):
@@ -669,6 +673,14 @@ async def test_consultation_breaker_and_drain(e):
         with pytest.raises(ValueError):
             await strata.consult(e, "demo", {"question": "test"}, lambda: True)
         assert a.consulting is None
+        if reason == "auth":
+            # A rejected transport must be replaced before testing other failures.
+            assert a.client is None and a.health == "AUTH_REQUIRED"
+            a.client = AsyncMock()
+            a.client.inspect.return_value = {"state": "idle", "queued": 0}
+            await strata.refresh(e, force=True)
+            assert e.providers.pool(a)["state"] == "HALF_OPEN"
+            a.client.request.assert_not_awaited()
     e.providers.save("pool/strata", state="CLOSED", reason="", next=0)
 
     async def hold(*args, **kw):

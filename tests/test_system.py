@@ -127,6 +127,39 @@ def test_classification(e):
     assert e.permit("b")
 
 
+def test_probe_recovery_and_event_commit_together(e):
+    second = Engine(e.cfg, e.cwd)
+    e.trip(runtime.Failure("auth"))
+    e.auth_restored()
+    assert e.permit("probe")
+
+    def events():
+        return second.db.execute(
+            "SELECT count(*) FROM events WHERE event_type='FALLBACK_RECOVERED'"
+        ).fetchone()[0]
+
+    old = e.emit
+
+    def fail(*args, **kwargs):
+        old(*args, **kwargs)
+        assert e.availability()["state"] == "CLOSED"
+        assert second.availability()["state"] == "HALF_OPEN" and events() == 0
+        raise RuntimeError("interrupted")
+
+    with (
+        patch.object(e, "emit", side_effect=fail),
+        pytest.raises(RuntimeError, match="interrupted"),
+    ):
+        e.recovered("probe")
+    assert events() == 0 and e.availability()["probe"] == "probe"
+    second.recovered("stale")
+    assert events() == 0
+    e.recovered("probe")
+    second.recovered("probe")
+    assert events() == 1 and second.availability()["state"] == "CLOSED"
+    second.db.close()
+
+
 @run
 async def test_breaker(e):
     calls = []

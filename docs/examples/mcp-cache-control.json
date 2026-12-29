@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "transport": "MCP in-memory / context standard",
+  "concurrency": 1,
+  "queue": "native",
+  "backend": "CPU TEXT",
+  "model": "embed-gemma:300m",
+  "version": "2b760c65cc3841ff54a027e21391994efb2314bc",
+  "space": "ae2e918f0948c9cc82b502989c27a369895577aa50e43f58d29a868006d5bbb6",
+  "normalizer": "NFC-v1",
+  "pairs": [],
+  "capacity_changed": false,
+  "corpus": "e304c12aedc485704d2c8991e69fba9775444ad57bbed23dcf32bfebf71b15dd",
+  "revision": "4d46de9e3681b809580312497a99628695454b87",
+  "index": "structure-v1:memory-v3:256:2b760c65cc3841ff54a027e21391994efb2314bc",
+  "epoch": 0,
+  "control": {
+    "n": 60,
+    "modes": {
+      "TEXT": 60
+    },
+    "empty": 15,
+    "relevant_at_5": 45,
+    "negative_with_hits": 0,
+    "stage_ms": {
+      "median": 28.6843,
+      "p95": 46.2565
+    },
+    "full_ms": {
+      "median": 32.4044,
+      "p95": 52.108
+    },
+    "busy": 0,
+    "lease_wait_ms": 0,
+    "npu_packets": 0
+  },
+  "status": "verified",
+  "client_peak_bytes": 85372928,
+  "npu_peak_bytes": null,
+  "peak_bound_bytes": 85372928,
+  "npu_packets": 0,
+  "busy": 0,
+  "lease_wait_ms": 0
+}

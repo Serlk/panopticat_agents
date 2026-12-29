@@ -10,15 +10,29 @@ from pathlib import Path
 
 os.umask(0o077)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from worker import lab_backup
 from worker.policy import CONFIG, load, require
 from worker.store import Store
 
 home = Path.home()
 archives = home / ".local/state/panopticat-archives"
-archives.mkdir(exist_ok=True, mode=0o700)
 stamp = time.strftime("%Y%m%d-%H%M%S")
 settings = load()
 state = settings.state
+index_command = sys.argv[1:2] == ["routing-indexes"]
+if not index_command:
+    archives.mkdir(exist_ok=True, mode=0o700)
+if index_command:
+    require(
+        sys.argv[2:] in ([], ["build"]), "usage: panopticat routing-indexes [build]"
+    )
+    if not sys.argv[2:]:
+        reader = Store(settings, read_only=True)
+        try:
+            print(reader.routing_index_status())
+        finally:
+            reader.db.close()
+        sys.exit(0)
 query = subprocess.run(
     [
         "systemctl",
@@ -35,8 +49,23 @@ require(
     query.stdout.strip() in (b"inactive", b"failed"),
     "run panopticat stop before maintenance",
 )
-store = Store(settings)
-with store.lock("orchestrator"):
+store = Store(settings, existing=index_command)
+with (
+    store.lock("orchestrator"),
+    store.lock("lab-measurement"),
+    store.lock("capacity-policy"),
+    store.lock("capacity"),
+    store.lock("device-NPU"),
+    store.lock("strata-inference"),
+    store.lock("strata-bridge"),
+    store.lock("strata-mode"),
+):
+    store.assert_current()
+    if index_command:
+        store.build_routing_indexes()
+        print(store.routing_index_status())
+        sys.exit(0)
+    lab_backup.require_idle(store)
     require(
         not any(t["status"] in ("RUNNING", "APPLYING") for t in store.all()),
         "reconcile active work first",
@@ -47,6 +76,10 @@ with store.lock("orchestrator"):
         shutil.copyfile(CONFIG, target / "config.toml")
         with sqlite3.connect(target / "state.sqlite") as db:
             store.db.backup(db)
+        with sqlite3.connect(target / "state.sqlite") as db:
+            from types import SimpleNamespace
+
+            lab_backup.verify(SimpleNamespace(db=db, root=state), target)
         for t in store.all():
             if t.get("cleaned"):
                 continue
@@ -83,6 +116,8 @@ with store.lock("orchestrator"):
             other.db.execute("PRAGMA integrity_check").fetchone()[0] == "ok",
             "invalid database",
         )
+        lab_backup.verify(other)
+        lab_backup.restrict_restored(store, other)
         for t in other.all():
             t["sid"] = None
             other.save(t)

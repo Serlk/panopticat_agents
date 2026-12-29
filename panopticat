@@ -4,7 +4,7 @@ base="$HOME/.local/share/kimi-worker"
 if [ "$#" -eq 0 ]; then set -- status; fi
 case "$1" in
   start|stop|restart|status|enable|disable) exec systemctl --user "$1" panopticat.service ;;
-  backup|restore-state) exec "$base/.venv/bin/python" -I "$base/maintenance.py" "$@" ;;
+  backup|restore-state|routing-indexes) exec "$base/.venv/bin/python" -I "$base/maintenance.py" "$@" ;;
   health) exec curl -q --noproxy '*' -fsS http://127.0.0.1:8765/health ;;
   open) exec xdg-open http://127.0.0.1:8765/ ;;
   pair|agent) exec "$base/.venv/bin/python" -I "$base/entry.py" "$@" ;;

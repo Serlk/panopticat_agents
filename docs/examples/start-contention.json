@@ -1,0 +1,193 @@
+{
+  "schema": 1,
+  "timer_ms": 15,
+  "scheduled_release_ms": 120,
+  "writer": "BEGIN IMMEDIATE / second SQLite WAL connection",
+  "before": {
+    "start": {
+      "outcome": "409",
+      "timer_ms": 3002.64,
+      "response_ms": 3003.67,
+      "spawns": 0,
+      "reservations": 0,
+      "test_started": 0,
+      "test_completed": 0
+    },
+    "revoke": {
+      "outcome": "409",
+      "timer_ms": 3002.5,
+      "response_ms": 3003.4,
+      "spawns": 0,
+      "reservations": 0,
+      "test_started": 0,
+      "test_completed": 0
+    },
+    "web": {
+      "outcome": "OperationalError",
+      "timer_ms": 3002.91,
+      "response_ms": 3003.11,
+      "spawns": 0,
+      "reservations": 0,
+      "test_started": 0,
+      "test_completed": 0
+    },
+    "rpc": {
+      "outcome": "ToolError",
+      "timer_ms": 3002.31,
+      "response_ms": 3002.73,
+      "spawns": 0,
+      "reservations": 0,
+      "test_started": 0,
+      "test_completed": 0
+    },
+    "claimed": {
+      "outcome": "OperationalError",
+      "timer_ms": 3002.18,
+      "response_ms": 3002.1,
+      "spawns": 0,
+      "reservations": 0,
+      "test_started": 0,
+      "test_completed": 0
+    },
+    "unit": {
+      "outcome": "OperationalError",
+      "timer_ms": 3001.29,
+      "response_ms": 3001.24,
+      "spawns": 0,
+      "reservations": 0,
+      "test_started": 1,
+      "test_completed": 0
+    },
+    "epoch": {
+      "outcome": "RUNNING",
+      "timer_ms": 3002.59,
+      "response_ms": 3002.56,
+      "spawns": 0,
+      "reservations": 0,
+      "test_started": 0,
+      "test_completed": 0
+    }
+  },
+  "after": {
+    "start": {
+      "outcome": "200",
+      "spawns": 0,
+      "reservations": 0,
+      "test_started": 0,
+      "test_completed": 0,
+      "response_ms": {
+        "min": 180.43,
+        "median": 180.56,
+        "max": 198.44
+      },
+      "timer_ms": {
+        "min": 15.16,
+        "median": 15.35,
+        "max": 15.44
+      }
+    },
+    "revoke": {
+      "outcome": "200",
+      "spawns": 0,
+      "reservations": 0,
+      "test_started": 0,
+      "test_completed": 0,
+      "response_ms": {
+        "min": 178.28,
+        "median": 180.4,
+        "max": 200.81
+      },
+      "timer_ms": {
+        "min": 15.11,
+        "median": 15.18,
+        "max": 15.22
+      }
+    },
+    "web": {
+      "outcome": "200",
+      "spawns": 1,
+      "reservations": 0,
+      "test_started": 1,
+      "test_completed": 1,
+      "response_ms": {
+        "min": 319.38,
+        "median": 328.79,
+        "max": 351.12
+      },
+      "timer_ms": {
+        "min": 16.0,
+        "median": 16.03,
+        "max": 16.23
+      }
+    },
+    "rpc": {
+      "outcome": "checked",
+      "spawns": 1,
+      "reservations": 0,
+      "test_started": 1,
+      "test_completed": 1,
+      "response_ms": {
+        "min": 299.03,
+        "median": 343.98,
+        "max": 358.63
+      },
+      "timer_ms": {
+        "min": 15.81,
+        "median": 15.82,
+        "max": 15.85
+      }
+    },
+    "claimed": {
+      "outcome": "checked",
+      "spawns": 1,
+      "reservations": 0,
+      "test_started": 1,
+      "test_completed": 1,
+      "response_ms": {
+        "min": 266.91,
+        "median": 352.45,
+        "max": 358.57
+      },
+      "timer_ms": {
+        "min": 15.13,
+        "median": 15.13,
+        "max": 15.19
+      }
+    },
+    "unit": {
+      "outcome": "checked",
+      "spawns": 1,
+      "reservations": 0,
+      "test_started": 1,
+      "test_completed": 1,
+      "response_ms": {
+        "min": 262.57,
+        "median": 333.39,
+        "max": 335.08
+      },
+      "timer_ms": {
+        "min": 15.1,
+        "median": 15.12,
+        "max": 15.23
+      }
+    },
+    "epoch": {
+      "outcome": "COMPLETED",
+      "spawns": 1,
+      "reservations": 0,
+      "test_started": 0,
+      "test_completed": 0,
+      "response_ms": {
+        "min": 256.84,
+        "median": 286.23,
+        "max": 291.49
+      },
+      "timer_ms": {
+        "min": 15.1,
+        "median": 15.11,
+        "max": 15.11
+      }
+    }
+  },
+  "samples_after": 3
+}

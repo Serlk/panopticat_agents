@@ -73,6 +73,7 @@ GLOBAL = [
     "kimi-reviewer",
     "kimi-integration",
     "kimi-token-optimizer",
+    "project-coordination",
 ]
 
 
@@ -116,6 +117,15 @@ class Scope(Strict):
     shared: list[Name] = Field(default_factory=list)
 
 
+class SkillPolicy(Strict):
+    requires: dict[Name, list[Name]] = Field(default_factory=dict, max_length=64)
+    conflicts: dict[Name, list[Name]] = Field(default_factory=dict, max_length=64)
+    forbidden: list[Name] = Field(default_factory=list, max_length=64)
+    # Optional stricter ceiling for required bundles. Recommendations are
+    # always bounded, even when a legacy profile has no explicit ceiling.
+    max_bytes: int | None = Field(default=None, ge=1, le=32768)
+
+
 class Restrictions(Strict):
     max_kimi_workers: int | None = Field(default=None, ge=1, le=8)
     task_timeout_seconds: int | None = Field(default=None, ge=5, le=7200)
@@ -128,6 +138,9 @@ class Restrictions(Strict):
 
 
 class Profile(Restrictions):
+    ram_class: Literal["unknown", "normal", "high"] = "unknown"
+    semantic_shadow: bool = False
+    embedding_profiles: dict[Name, Name] = Field(default_factory=dict, max_length=32)
     allowed_providers: list[Name] | None = None
     forbidden_providers: list[Name] = Field(default_factory=list)
     preferred_providers: list[Name] = Field(default_factory=list)
@@ -148,6 +161,7 @@ class Profile(Restrictions):
     codex_role: Name = "lead"
     kimi_role: Name = "developer"
     skills: Scope = Scope()
+    skill_policy: SkillPolicy = SkillPolicy()
     routing: dict[Category, Rule] = Field(default_factory=dict)
     security: Guard = Guard()
     knowledge: list[str] = Field(default_factory=list, max_length=32)
@@ -187,6 +201,16 @@ def parse(text, pid):
         profile.project_id == pid and profile.project_type in templates(),
         "profile identity or type",
     )
+    from .embedding_profiles import ACTIONS, available
+
+    require(
+        all(
+            key in set(Category.__args__) | set(ACTIONS) | {"search", "context"}
+            and value in available(profile.project_type)
+            for key, value in profile.embedding_profiles.items()
+        ),
+        "unavailable embedding profile",
+    )
     require(all(len(m) <= 100 for m in profile.milestones or []), "milestone too long")
     for v in [*profile.roadmap, *(profile.milestones or []), *profile.review_checks]:
         require(
@@ -217,12 +241,15 @@ def public_lines(text):
 def dump(p):
     lines = []
 
+    def segment(key):
+        return key if re.fullmatch(r"[a-zA-Z0-9_-]+", key) else json.dumps(key)
+
     def visit(path, data):
         if path:
-            lines.append("[" + ".".join(path) + "]")
+            lines.append("[" + ".".join(map(segment, path)) + "]")
         for key, v in data.items():
             if not isinstance(v, dict):
-                lines.append(key + " = " + json.dumps(v, ensure_ascii=False))
+                lines.append(segment(key) + " = " + json.dumps(v, ensure_ascii=False))
         for key, v in data.items():
             if isinstance(v, dict):
                 visit([*path, key], v)
@@ -305,6 +332,9 @@ def effective(e, p, task=None):
     for k in (
         "project_id",
         "project_type",
+        "ram_class",
+        "embedding_profiles",
+        "semantic_shadow",
         "priority",
         "lifecycle_stage",
         "group",
@@ -320,6 +350,7 @@ def effective(e, p, task=None):
         "codex_role",
         "kimi_role",
         "skills",
+        "skill_policy",
         "kimi_enabled",
         "routing",
         "knowledge",
@@ -344,9 +375,32 @@ def effective(e, p, task=None):
         grants.add("strata")
     else:
         grants.discard("strata")
+    # Validate the configured ceiling separately from current availability.
+    inactive = set()
+    if hasattr(e, "providers"):
+        from .p100 import pinned
+
+        row = e.providers.read("p100-root/" + p.project_id)
+        if row.get("pin"):
+            grants.add("p100")
+            if not pinned(e, p.project_id):
+                inactive.add("p100")
+        if row.get("revoked"):
+            inactive.add("p100")
+        local = e.providers.read("strata-root/" + p.project_id)
+        if local.get("revoked"):
+            inactive.add("strata")
+        elif local.get("pin"):
+            from . import strata_access
+
+            try:
+                strata_access.access(e, p.project_id)
+            except (ValueError, OSError, RuntimeError, KeyError):
+                inactive.add("strata")
     if p.allowed_providers is not None:
         require(set(p.allowed_providers) <= grants, "provider grant required")
         grants &= set(p.allowed_providers)
+    grants -= inactive
     if not p.kimi_enabled:
         grants.discard("kimi")
     setval(
@@ -426,6 +480,21 @@ def change(e, pid, text, expected, *, commit=False, actor="codex"):
             "unverified documentation",
         )
     data = effective(e, p)
+    if p.skill_policy.model_fields_set:
+        from .context import catalog
+
+        index = catalog(e, p)
+        for category, rule in p.routing.items():
+            if rule.required_skills:
+                choices = [
+                    index.bundle(category, rule.required_skills, agent)
+                    for agent in ("kimi", "codex")
+                    if agent in rule.allowed_agents
+                ]
+                require(
+                    any(not b.blocked and not b.missing for b in choices),
+                    "incompatible required skills",
+                )
     body = dump(p)
     require(len(body.encode()) <= 6000, "profile too large")
     result = {

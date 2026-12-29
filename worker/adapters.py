@@ -45,6 +45,8 @@ class AgentProvider:
     )
     quality = 2
     supported = True
+    # Optional SHA-256 of locally attested weights. Never sourced from model text.
+    model_revision: str | None = None
 
     def __init__(self, id, name, pool=None):
         self.id = id
@@ -140,15 +142,15 @@ class Codex(AgentProvider):
             return "AUTH_REQUIRED"
         return "CONFIGURED"
 
-    async def invoke(self, cfg, folder, prompt, sid, execute):
+    async def invoke(self, cfg, folder, prompt, sid, execute, *, on_usage=None):
         if self.probe(cfg) != "CONFIGURED":
             raise runtime.Failure("auth")
         return await runtime.invoke(
-            cfg, folder, prompt, None, execute, provider="codex"
+            cfg, folder, prompt, None, execute, provider="codex", on_usage=on_usage
         )
 
 
-def codex_carrier(cfg, sock):
+def codex_carrier(cfg, sock, *, observer=False):
     # Keep the installed executable identity for path-aware network routing.
     # The CLI resolves its code-mode tool host beside the executable. Bind
     # only these two programs, never the release directory or the home tree.
@@ -170,6 +172,11 @@ def codex_carrier(cfg, sock):
         "CODEX_HOME",
         "/tmp/codex",
     ]
+    if observer:
+        from . import codex_request
+
+        require(cfg.codex_request_metrics, "request metrics not enabled")
+        args += codex_request.mounts(sock.parent)
     if not cfg._titles_only:
         args += [
             "--ro-bind",
@@ -246,7 +253,6 @@ def codex_carrier(cfg, sock):
 def codex_result(out, *, exit_code=0, stderr=b"", proposal=False):
     completed = False
     msg = None
-    measured = {}
     for line in out.splitlines():
         try:
             event = json.loads(line)
@@ -271,7 +277,6 @@ def codex_result(out, *, exit_code=0, stderr=b"", proposal=False):
             msg = event["item"].get("text")
         if event.get("type") == "turn.completed":
             completed = True
-            measured = usage.tokens(event.get("usage"))
     if exit_code:
         raise runtime.classify(stderr.decode(errors="replace"))
     if not msg:
@@ -283,7 +288,7 @@ def codex_result(out, *, exit_code=0, stderr=b"", proposal=False):
         result = proposals.report(msg)
     else:
         _, result = runtime.parse(pack({"role": "assistant", "content": msg}))
-    result["_usage"] = measured
+    result["_usage"] = usage.codex_turns(out)
     return None, result, len(out)
 
 
@@ -365,6 +370,7 @@ class CatalogOnly(AgentProvider):
 
 
 def installed():
+    from .p100 import P100
     from .strata import Strata
 
     adapters = [
@@ -375,5 +381,6 @@ def installed():
         CatalogOnly("claude", "Claude Code"),
         CatalogOnly("gemini", "Gemini CLI"),
         CatalogOnly("ollama", "Ollama"),
+        P100(),
     ]
     return {p.id: p for p in adapters}

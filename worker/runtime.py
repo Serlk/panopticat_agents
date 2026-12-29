@@ -3,22 +3,27 @@ import json
 import os
 import re
 import signal
+import sqlite3
 import tempfile
 import time
 import uuid
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
-from . import inspection
+from . import inspection, kimi_diagnostic
 from .policy import KHOME, KIMI, ROOT, clean, managed, require
+from .store import WriterBusy, bounded_writer, sqlite_full
 from .toolset import BASELINE, command
-from .trees import pack, validate
+from .trees import digest, pack, validate
 
 job_context = ContextVar("job_context", default=None)
+provider_admission = ContextVar("provider_admission", default=None)
 
 
 class Failure(Exception):
     def __init__(self, reason, until=None):
+        self.diagnostic = None
         self.reason = reason
         self.until = until
         super().__init__(reason)
@@ -27,13 +32,22 @@ class Failure(Exception):
 def classify(error):
     # CLI progress may include untrusted source text. Only inspect the terminal
     # diagnostic, plus a trailing numeric Retry-After if the CLI supplied one.
-    parts = error.strip().splitlines()
-    error = (
-        "\n".join(parts[-2:])
-        if parts and parts[-1].lower().startswith("retry-after:")
-        else (parts[-1] if parts else "")
-    )
-    if error.lstrip().startswith(("{", "[tool", "$")):
+    # Do not let terminal control sequences or an invalid Retry-After line
+    # turn structured tool output into evidence of an explicit refusal.
+    parts = error.rstrip(" \r\n").rsplit("\n", 2)
+    error = parts.pop().strip(" \t")
+    delay = None
+    if error.lower().startswith("retry-after:"):
+        retry = re.fullmatch(r"retry-after:[ \t]*([0-9]{1,7})", error, re.IGNORECASE)
+        if not retry or not parts:
+            return Failure("cli")
+        delay = int(retry[1])
+        error = parts[-1].removesuffix("\r")
+    if (
+        len(error) > 8192
+        or error.lstrip().startswith(("{", "[", "$"))
+        or any(not c.isprintable() and c != "\t" for c in error)
+    ):
         return Failure("cli")
     for reason, rx in [
         (
@@ -48,12 +62,15 @@ def classify(error):
         ),
     ]:
         if re.search(rx, error, re.IGNORECASE):
-            retry = re.search(r"(?im)^retry-after:\s*(\d{1,7})\s*$", error)
-            return Failure(reason, time.time() + int(retry[1]) if retry else None)
+            return Failure(reason, time.time() + delay if delay is not None else None)
     return Failure("cli")
 
 
-def base(cfg, carrier=False):
+def base(cfg, carrier=False, *, python_only=False):
+    require(
+        not python_only or (not carrier and cfg._tools == ["python3"]),
+        "invalid driver sandbox",
+    )
     r = cfg.resource_limits
     args = [
         "/usr/bin/bwrap",
@@ -110,7 +127,7 @@ def base(cfg, carrier=False):
         if Path("/usr/local").is_dir():
             args += ["--tmpfs", "/usr/local", "--remount-ro", "/usr/local"]
         args += ["--tmpfs", "/usr/bin"]
-        for name in sorted(set(BASELINE + cfg._tools)):
+        for name in ["python3"] if python_only else sorted(set(BASELINE + cfg._tools)):
             source = command(name)
             if source:
                 args += ["--ro-bind", str(source), "/usr/bin/" + name]
@@ -175,7 +192,39 @@ def progress(line):
         return "mcp." + kind.split(".")[1]
 
 
-async def run(cfg, argv, data, bound, timeout, *, codex_events=False):
+async def register_unit(job, unit, admission):
+    """Only callers able to revalidate their grants may yield before dispatch."""
+    e, owner = job
+
+    def insert():
+        e.db.execute("INSERT INTO units VALUES(?,?,?)", (unit, owner, time.time()))
+
+    preflight = None
+    if admission is None and (binding := provider_admission.get()):
+        expected, admission, preflight = binding
+        require(job == expected, "provider owner changed")
+    if admission is None:
+        insert()
+        return
+    async with bounded_writer(e, preflight=preflight):
+        allowed = admission()
+        if allowed:
+            insert()
+    # The guard can commit invalidation of a stale review without a spawn.
+    require(allowed, "admission changed")
+
+
+async def run(
+    cfg,
+    argv,
+    data,
+    bound,
+    timeout,
+    *,
+    codex_events=False,
+    stdout_buffer=None,
+    admission=None,
+):
     r = cfg.resource_limits
     unit = "kimi-worker-" + uuid.uuid4().hex + ".service"
     args = [
@@ -190,11 +239,10 @@ async def run(cfg, argv, data, bound, timeout, *, codex_events=False):
         unit,
     ]
     job = job_context.get()
-    if job and job[0].daemon:
-        job[0].db.execute(
-            "INSERT INTO units VALUES(?,?,?)", (unit, job[1], time.time())
-        )
-        if os.environ.get("PANOPTICAT_UNIT") == "1":
+    require(admission is None or (job and job[1]), "missing owner")
+    if job and job[1]:
+        await register_unit(job, unit, admission)
+        if job[0].daemon and os.environ.get("PANOPTICAT_UNIT") == "1":
             args += [
                 "-p",
                 "BindsTo=panopticat.service",
@@ -219,12 +267,18 @@ async def run(cfg, argv, data, bound, timeout, *, codex_events=False):
     )
 
     async def read(stream, n):
-        buf = bytearray()
+        buf = (
+            stdout_buffer
+            if stream is p.stdout and stdout_buffer is not None
+            else bytearray()
+        )
         # Do not stop on reconnect notices. CLI transport fallback shares our deadline.
         watch = job and job[0].daemon and stream is p.stdout and codex_events
         cursor = count = 0
         while chunk := await stream.read(65536):
             if len(buf) + len(chunk) > n:
+                if buf is stdout_buffer:
+                    buf.extend(chunk[: n - len(buf)])
                 raise Failure("output_limit")
             buf.extend(chunk)
             if watch and count < 80:
@@ -264,6 +318,7 @@ async def run(cfg, argv, data, bound, timeout, *, codex_events=False):
         finally:
             p.stdin.close()
 
+    finished = False
     try:
         async with asyncio.timeout(timeout):
             out, err, _, code = await asyncio.gather(
@@ -272,10 +327,21 @@ async def run(cfg, argv, data, bound, timeout, *, codex_events=False):
                 write(),
                 p.wait(),
             )
-            return code, out, err
+            finished = code >= 0
     finally:
-        stopped = p.returncode is not None
-        if p.returncode is None:
+        if not finished:
+            # Close the launcher first. A transient start racing an earlier
+            # stop must not recreate work after we give back its reservation.
+            if p.returncode is None:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                # Pipes inherited by the cgroup can outlive the launcher.
+                try:
+                    await asyncio.wait_for(p.wait(), 1)
+                except TimeoutError:
+                    pass
             stop = await asyncio.create_subprocess_exec(
                 "/usr/bin/systemctl",
                 "--user",
@@ -286,22 +352,43 @@ async def run(cfg, argv, data, bound, timeout, *, codex_events=False):
                 stderr=-3,
             )
             try:
-                stopped = (await asyncio.wait_for(stop.wait(), 5)) == 0
+                await asyncio.wait_for(stop.wait(), 5)
             except TimeoutError:
                 stop.kill()
                 await stop.wait()
-            if p.returncode is None:
+        if job and job[1]:
+            from . import lab_workloads
+
+            if p.returncode is not None and await lab_workloads.inactive(unit):
                 try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            await p.wait()
-        if stopped and job and job[0].daemon:
-            job[0].db.execute("DELETE FROM units WHERE unit=?", (unit,))
+                    async with bounded_writer(job[0]):
+                        job[0].db.execute(
+                            "DELETE FROM units WHERE unit=? AND task=?", (unit, job[1])
+                        )
+                except (WriterBusy, sqlite3.Error) as exc:
+                    if isinstance(exc, sqlite3.Error) and not sqlite_full(exc):
+                        raise
+                    # Leave the unit as a fence. Preserve cancellation and
+                    # a nonzero exit diagnostic on FULL, never accept success
+                    # until retirement has been committed.
+                    if finished and (code == 0 or isinstance(exc, WriterBusy)):
+                        raise Failure("uncertain") from None
+            elif finished:
+                raise Failure("uncertain")
+    if not finished:
+        raise Failure("interrupted")
+    return code, out, err
 
 
 async def offline(
-    cfg, files, *, command=None, test=None, readonly=False, metadata=None
+    cfg,
+    files,
+    *,
+    command=None,
+    test=None,
+    readonly=False,
+    metadata=None,
+    admission=None,
 ):
     if test and cfg._tools is not None:
         # Only the trusted independent test runner can add its configured executable.
@@ -334,6 +421,7 @@ async def offline(
         pack(req),
         cfg.max_output_size if test else cfg.bound * 4 + cfg.max_output_size,
         cfg.task_timeout,
+        **({"admission": admission} if admission is not None else {}),
     )
     if test:
         return code, clean((out + err).decode(errors="replace"), 4096)
@@ -376,6 +464,7 @@ def carrier(cfg, folder, sock, sid):
         ): f"/profile/agents/{agent}.md",
         sock: "/run/workspace.sock",
     }
+    prepared = None
     args += ["--dir", "/skills"]
     job = job_context.get()
     if job and job[1] and not cfg._static_read:
@@ -387,9 +476,15 @@ def carrier(cfg, folder, sock, sid):
         if frozen:
             require(task["model"] == model, "model policy changed")
             p = profiles.stored(e, task["project"], frozen["version"])[1]
-            for name, path in context.skill_files(e, p, frozen["selected"]).items():
-                mounts[path] = "/skills/" + name + "/SKILL.md"
+            # Mount only verified bytes from the per-invocation private
+            # temporary directory, never a mutable catalog path.
+            for name, text in context.frozen_text(e, p, frozen, "kimi").items():
+                with tempfile.NamedTemporaryFile(dir=sock.parent, delete=False) as copy:
+                    copy.write(text.encode())
+                mounts[Path(copy.name)] = "/skills/" + name + "/SKILL.md"
+            prepared = digest(frozen["selected"])
     mount_managed(args, mounts)
+    cfg._skill_copies = prepared
     args += [
         "--remount-ro",
         "/",
@@ -413,21 +508,28 @@ def parse(out):
     for line in out.splitlines():
         try:
             event = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if not isinstance(event, dict):
             continue
+        if event.get("type") == "error" and "role" not in event:
+            # Even a successful wrapper exit cannot turn a failed stream into
+            # a successful assistant response or a confirmed refusal.
+            raise Failure("cli")
         if event.get("type") == "session.resume_hint":
             sid = event.get("session_id")
         if event.get("role") == "assistant" and not event.get("tool_calls"):
             answer = event.get("content")
             if isinstance(answer, list):
-                answer = "".join(
-                    x.get("text", "") for x in answer if isinstance(x, dict)
-                )
+                parts = [x.get("text", "") for x in answer if isinstance(x, dict)]
+                if not all(isinstance(part, str) for part in parts):
+                    raise Failure("invalid_reply")
+                answer = "".join(parts)
     if not isinstance(answer, str) or not answer:
         raise Failure("invalid_reply")
-    if sid and not re.fullmatch("[a-zA-Z0-9_-]{1,128}", sid):
+    if sid is not None and (
+        not isinstance(sid, str) or not re.fullmatch("[a-zA-Z0-9_-]{1,128}", sid)
+    ):
         raise Failure("session")
     try:
         result = json.loads(answer.removeprefix("```json").removesuffix("```").strip())
@@ -440,13 +542,38 @@ def parse(out):
     return sid, result
 
 
-async def invoke(cfg, folder, prompt, sid, execute, provider="kimi"):
+@contextmanager
+def bind_address(path):
+    """Linux sockaddr_un has 108 bytes including NUL. Keep the actual mount
+    source inside the private attempt folder even when its absolute name
+    is too long to pass to bind(). Never expose the fd path to the agent.
+    """
+    require(path.name in {"w", "m"}, "invalid carrier socket")
+    if len(os.fsencode(path)) < 108:
+        yield str(path)
+        return
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        private = os.fstat(fd)
+        require(
+            private.st_uid == os.getuid() and not private.st_mode & 0o077,
+            "private carrier folder required",
+        )
+        yield f"/proc/self/fd/{fd}/{path.name}"
+    finally:
+        os.close(fd)
+
+
+async def invoke(cfg, folder, prompt, sid, execute, provider="kimi", *, on_usage=None):
     from . import adapters
 
     lock = asyncio.Lock()
     pending = set()
 
+    bridge = False
+
     async def handle(reader, writer):
+        nonlocal bridge
         pending.add(asyncio.current_task())
         try:
             obj = json.loads(await reader.readline())
@@ -459,6 +586,7 @@ async def invoke(cfg, folder, prompt, sid, execute, provider="kimi"):
                     isinstance(cmd, str) and 0 < len(cmd) <= 32768, "command length"
                 )
             async with lock:
+                bridge = True
                 result = await execute(cmd)
             writer.write(pack(result) + b"\n")
             await writer.drain()
@@ -468,35 +596,90 @@ async def invoke(cfg, folder, prompt, sid, execute, provider="kimi"):
             writer.close()
             pending.discard(asyncio.current_task())
 
-    with tempfile.TemporaryDirectory(dir=cfg.state) as d:
+    with tempfile.TemporaryDirectory(dir=cfg.state) as d, ExitStack() as stack:
         sock = Path(d) / "w"
+        observer = None
+        if provider == "codex" and cfg.codex_request_metrics:
+            from . import codex_request
+
+            try:
+                observer = stack.enter_context(codex_request.Observer(Path(d)))
+            except OSError:
+                # A missing optional observer must not resubmit a provider request.
+                pass
         args = (
-            adapters.codex_carrier(cfg, sock)
+            adapters.codex_carrier(
+                cfg, sock, **({"observer": True} if observer else {})
+            )
             if provider == "codex"
             else carrier(cfg, folder, sock, sid)
         )
-        server = await asyncio.start_unix_server(handle, sock, limit=131072)
+        address = stack.enter_context(bind_address(sock))
+        server = await asyncio.start_unix_server(handle, address, limit=131072)
+        # Reuse the bounded stdout buffer so a timeout can preserve counters
+        # from complete records. Never retain partial JSON or the raw response.
+        capture = bytearray() if provider == "codex" and on_usage else None
+        out = None
+        code = None
         try:
-            async with server:
-                code, out, err = await run(
-                    cfg,
-                    args,
-                    prompt.encode(),
-                    cfg.max_output_size,
-                    cfg.task_timeout,
-                    codex_events=provider == "codex",
+            try:
+                async with server:
+                    code, out, err = await run(
+                        cfg,
+                        args,
+                        prompt.encode(),
+                        cfg.max_output_size,
+                        cfg.task_timeout,
+                        codex_events=provider == "codex",
+                        **({"stdout_buffer": capture} if capture is not None else {}),
+                    )
+            finally:
+                for t in list(pending):
+                    t.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+            if provider == "codex":
+                response = adapters.codex_result(
+                    out, exit_code=code, stderr=err, proposal=cfg._proposal
                 )
-        finally:
-            for t in list(pending):
-                t.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-        if provider == "codex":
-            return adapters.codex_result(
-                out, exit_code=code, stderr=err, proposal=cfg._proposal
-            )
-        if code:
-            raise classify(err.decode(errors="replace"))
-        sid, result = parse(out)
+                if observer:
+                    result = response[1]
+                    evidence = observer.verify(out, result["_usage"])
+                    if evidence:
+                        result["_usage"]["request_evidence"] = evidence
+                return response
+        except BaseException as failure:
+            if capture is not None:
+                from . import usage
+
+                frame = out if out is not None else capture[: capture.rfind(b"\n") + 1]
+                measured = usage.codex_turns(frame, interrupted=code != 0)
+                if measured:
+                    try:
+                        # A valid metered turn may still fail the task's output schema.
+                        if observer and code == 0:
+                            evidence = observer.verify(frame, measured)
+                            if evidence:
+                                measured["request_evidence"] = evidence
+                        on_usage(measured)
+                    except Exception:  # noqa: BLE001 - preserve provider and cancellation semantics
+                        failure.add_note("Counter persistence failed")
+            raise
+        try:
+            if code:
+                raise classify(err.decode(errors="replace"))
+            sid, result = parse(out)
+        except Failure as failure:
+            # Metadata for the monitor only. Neither pipe supplies a receipt.
+            failure.diagnostic = kimi_diagnostic.observe(code, out, err, bridge)
+            raise
+        # This is the alias on a completed local CLI invocation, not the
+        # server model or a count of upstream requests.
+        if provider == "kimi" and isinstance(args, list) and args.count("--model") == 1:
+            from .usage import ClientModel
+
+            arg = args.index("--model") + 1
+            if arg < len(args) and args[arg] == cfg.model_preferences[0]:
+                result["_usage"] = {"client_model": ClientModel("CLI", args[arg])}
         return sid, result, len(out)
 
 

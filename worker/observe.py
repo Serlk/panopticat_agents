@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from . import registry as projects
+from . import usage
 from .board import observe, report_hint
 from .discovery import visible
 from .events import tag
@@ -47,7 +48,7 @@ TOOLS = {
 }
 
 
-def record(e, cwd, args):
+def record(e, cwd, args, *, peer_pid=None):
     event = args["kind"]
     require(event in KINDS, "unknown event")
     registered = False
@@ -88,6 +89,13 @@ def record(e, cwd, args):
     for k in ("input_tokens", "output_tokens", "cached_input_tokens", "exit_code"):
         if type(args.get(k)) is int and (k == "exit_code" or 0 <= args[k] <= 10**12):
             payload[k] = args[k]
+    if event == "turn.completed":
+        counters = usage.codex_counts(payload)
+        for k in usage.TOKEN_FIELDS:
+            payload.pop(k, None)
+        payload.update(counters)
+        if args.get("usage_incomplete") is True:
+            payload["usage_incomplete"] = True
     turn = args.get("turn")
     if event in (
         "UserPromptSubmit",
@@ -106,6 +114,18 @@ def record(e, cwd, args):
         key = tag([kind, sid, turn, pid])
     else:
         key = tag([event, sid, turn, args.get("id"), pid]) if args.get("id") else None
+    unread = None
+    if (
+        registered
+        and peer_pid
+        and not args.get("agent")
+        and event in ("UserPromptSubmit", "Stop", "Interrupt", "SessionEnd")
+    ):
+        from . import coordination
+
+        host = coordination.origin(peer_pid, hook=True)
+        reference = "turn-" + tag([str(root), sid, turn]) if turn and sid else None
+        unread = coordination.bind(e, host, pid, sid, reference, event)
     if key and e.db.execute("SELECT 1 FROM events WHERE dedupe=?", (key,)).fetchone():
         return
     with e.transaction():
@@ -122,5 +142,12 @@ def record(e, cwd, args):
             key=key,
         )
 
-    if registered and event == "UserPromptSubmit" and card and not args.get("agent"):
-        return report_hint(e, pid, card)
+    monitor = getattr(e, "codex_memory", None)
+    if monitor and peer_pid and not args.get("agent"):
+        monitor.bind(peer_pid, pid, sid, card, kind)
+
+    if not args.get("agent") and registered and event == "UserPromptSubmit" and card:
+        hint = report_hint(e, pid, card)
+        if hint and unread:
+            hint["pending"] = unread
+        return hint

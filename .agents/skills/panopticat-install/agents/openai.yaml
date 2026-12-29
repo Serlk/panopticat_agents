@@ -1,0 +1,3 @@
+interface:
+  display_name: "Установка Panopticat"
+  short_description: "Проверить и установить Panopticat для Linux"

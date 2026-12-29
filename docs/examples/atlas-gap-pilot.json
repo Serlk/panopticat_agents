@@ -1,0 +1,254 @@
+{
+  "origin": "synthetic-two-commits-v1",
+  "fixture": "59f8b2b6b791b55da1ad83990bbab116098a81de13697561677098890971aa93",
+  "materialized_ranks": {
+    "baseline": [
+      1,
+      1,
+      1,
+      1,
+      null,
+      1,
+      null,
+      null
+    ],
+    "candidate": [
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      2
+    ]
+  },
+  "lookup": {
+    "baseline": {
+      "ranks": [
+        1,
+        1,
+        1,
+        1,
+        null,
+        1,
+        null,
+        null
+      ],
+      "bytes": 1133,
+      "elapsed_ms": 18885.82,
+      "mrr": 0.625,
+      "recall": 0.625
+    },
+    "candidate": {
+      "ranks": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        2
+      ],
+      "bytes": 1302,
+      "elapsed_ms": 18672.05,
+      "mrr": 0.9375,
+      "recall": 1.0
+    }
+  },
+  "encoder": {
+    "id": "embed-gemma:300m",
+    "version": "2b760c65cc3841ff54a027e21391994efb2314bc",
+    "backend": "FastFlowLM / AMD XDNA",
+    "projection": "first-256"
+  },
+  "files": 12,
+  "units": 14,
+  "seed_vectors": 10,
+  "rank_pairs": [
+    [
+      1,
+      1
+    ],
+    [
+      1,
+      1
+    ],
+    [
+      1,
+      1
+    ],
+    [
+      1,
+      1
+    ],
+    [
+      null,
+      1
+    ],
+    [
+      null,
+      1
+    ],
+    [
+      null,
+      1
+    ],
+    [
+      null,
+      1
+    ]
+  ],
+  "stage": "VALIDATED",
+  "gap_top_one": true,
+  "rollback_verified": true,
+  "metrics": {
+    "cases": 8,
+    "protocol": "max-cosine-path-k5-v1",
+    "packed": {
+      "baseline": {
+        "precision_at_k": 0.125,
+        "recall_at_k": 0.625,
+        "mrr": 0.625,
+        "ndcg_at_k": 0.625
+      },
+      "candidate": {
+        "precision_at_k": 0.2,
+        "recall_at_k": 1.0,
+        "mrr": 0.9375,
+        "ndcg_at_k": 0.9538662191964322
+      },
+      "case_regressions": 0,
+      "case_gains": 3,
+      "protocol": "atlas-paths-v5",
+      "budget": 2400,
+      "baseline_bytes": 1133,
+      "candidate_bytes": 1302,
+      "capped": 0
+    },
+    "baseline": {
+      "precision_at_k": 0.1,
+      "recall_at_k": 0.5,
+      "mrr": 0.5,
+      "ndcg_at_k": 0.5
+    },
+    "candidate": {
+      "precision_at_k": 0.2,
+      "recall_at_k": 1.0,
+      "mrr": 1.0,
+      "ndcg_at_k": 1.0
+    },
+    "case_regressions": 0,
+    "case_gains": 4,
+    "improved": true
+  },
+  "calls": [
+    {
+      "rows": 10,
+      "peak_bytes": 1069789184,
+      "ms": 4094.08
+    },
+    {
+      "rows": 4,
+      "peak_bytes": 1068457984,
+      "ms": 2951.17
+    },
+    {
+      "rows": 8,
+      "peak_bytes": 1069985792,
+      "ms": 3256.26
+    },
+    {
+      "rows": 1,
+      "peak_bytes": 1068707840,
+      "ms": 2084.46
+    },
+    {
+      "rows": 1,
+      "peak_bytes": 1068273664,
+      "ms": 2105.69
+    },
+    {
+      "rows": 1,
+      "peak_bytes": 1068462080,
+      "ms": 4146.31
+    },
+    {
+      "rows": 1,
+      "peak_bytes": 1067909120,
+      "ms": 2182.43
+    },
+    {
+      "rows": 1,
+      "peak_bytes": 1068003328,
+      "ms": 2078.38
+    },
+    {
+      "rows": 1,
+      "peak_bytes": 1068273664,
+      "ms": 1978.62
+    },
+    {
+      "rows": 1,
+      "peak_bytes": 1067941888,
+      "ms": 1967.28
+    },
+    {
+      "rows": 1,
+      "peak_bytes": 1067884544,
+      "ms": 1941.31
+    },
+    {
+      "rows": 1,
+      "peak_bytes": 1067786240,
+      "ms": 2097.77
+    },
+    {
+      "rows": 1,
+      "peak_bytes": 1067921408,
+      "ms": 2175.01
+    },
+    {
+      "rows": 1,
+      "peak_bytes": 1067999232,
+      "ms": 2202.3
+    },
+    {
+      "rows": 1,
+      "peak_bytes": 1068072960,
+      "ms": 2212.06
+    },
+    {
+      "rows": 1,
+      "peak_bytes": 1068736512,
+      "ms": 2232.96
+    },
+    {
+      "rows": 1,
+      "peak_bytes": 1068134400,
+      "ms": 2369.21
+    },
+    {
+      "rows": 1,
+      "peak_bytes": 1068716032,
+      "ms": 2554.0
+    },
+    {
+      "rows": 1,
+      "peak_bytes": 1068445696,
+      "ms": 2390.28
+    }
+  ],
+  "elapsed_ms": {
+    "seed": 4147.7,
+    "fill_0": 3009.32,
+    "evaluate": 3358.08,
+    "activate": 27.39,
+    "rollback": 35.91
+  },
+  "wall_ms": 48450.67,
+  "client_cpu_ms": 380.52,
+  "client_maxrss_kib": 95752,
+  "npu_utilization": null
+}

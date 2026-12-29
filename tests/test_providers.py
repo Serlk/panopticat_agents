@@ -228,7 +228,7 @@ async def test_probe_release_cancel_and_restart(e):
         status="RUNNING",
         owner="codex",
         pool=a.pool,
-        attempts=[{"provider": "codex", "at": 1}],
+        attempts=[{"provider": "codex", "at": 1, "delivery": "PREPARED"}],
     )
     e.save(t)
     e.providers.save("pool/" + a.pool, state="HALF_OPEN", probe=i)

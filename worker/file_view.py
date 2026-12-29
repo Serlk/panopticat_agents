@@ -195,6 +195,8 @@ def result_snapshot(e, pid, task_id, path, expected):
 
 
 def mount(app, e, auth, config):
+    folder_slots = asyncio.Semaphore(2)
+
     @app.get("/api/result-files/{pid}/{task_id}")
     async def result_file(
         pid: str,
@@ -223,6 +225,7 @@ def mount(app, e, auth, config):
         offset: int = Query(default=0, ge=0, le=100_000),
         path: str | None = Query(default=None, max_length=512),
         revision: str | None = Query(default=None, max_length=64),
+        decision_profile: int | None = Query(default=None, ge=1),
     ):
         session = auth.check(request)
         if path is not None and session["role"] != "control":
@@ -231,7 +234,48 @@ def mount(app, e, auth, config):
         try:
             # Resolve the current registration on the event loop. Pure Git
             # reads can then run in a thread without touching the service DB.
+            from . import atlas, folder_index, memory
+
+            folder_index.key(pid)
+
+            def check_profile():
+                if decision_profile is None:
+                    return
+                from . import decision_history, profiles
+
+                version, profile = profiles.stored(e, pid)
+                require(
+                    version == decision_profile
+                    and revision
+                    and profile.verified_revision == revision
+                    and path in profile.knowledge
+                    and decision_history.candidate(path),
+                    "decision unavailable",
+                )
+
+            if folder_index.available(e, pid):
+                require(decision_profile is None, "Git required")
+                require(
+                    session["role"] == "control" and path and revision, "preview only"
+                )
+                if folder_slots.locked():
+                    raise HTTPException(429, "Local preview busy")
+                async with folder_slots:
+                    pin, _, snap, _ = folder_index.resolve(e, pid)
+                    require(
+                        await memory.bounded_read(memory.head, snap) == revision
+                        and path in snap.files,
+                        "stale folder",
+                    )
+                    data = text_preview(snap.files[path][1], revision)
+                    await atlas.validate(e, folder_index.key(pid), pin, revision)
+                if auth.check(request)["role"] != "control":
+                    raise HTTPException(403)
+                response.headers["Cache-Control"] = "no-store"
+                return data
+            check_profile()
             project, git = project_git(e, pid)
+            project = project.model_copy(deep=True)
             data = await asyncio.to_thread(
                 read_snapshot,
                 git,
@@ -242,6 +286,29 @@ def mount(app, e, auth, config):
                 path,
                 revision,
             )
+            if decision_profile is not None and data["status"] == "TEXT":
+                tip = (
+                    (
+                        await asyncio.to_thread(
+                            git.git, "rev-parse", "--verify", "HEAD^{commit}"
+                        )
+                    )
+                    .decode("ascii")
+                    .strip()
+                )
+                if tip != revision:
+                    data = {
+                        "revision": tip if git_safe.HASH.fullmatch(tip) else None,
+                        "status": "STALE",
+                    }
+            # A logout, project rebind or policy change while Git was reading
+            # must take precedence even when the requested commit matched.
+            config()
+            if auth.check(request)["role"] != "control" and path is not None:
+                raise HTTPException(403)
+            current, latest = project_git(e, pid)
+            require(project == current and git.repo == latest.repo, "project changed")
+            check_profile()
         except (ValueError, RuntimeError, OSError):
             raise HTTPException(409, "Project files unavailable") from None
         response.headers["Cache-Control"] = "no-store"

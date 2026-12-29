@@ -377,6 +377,7 @@ def test_usage(e):
         "turns": 2,
         "completed": 2,
         "tools": 130,
+        "partial_attempts": 0,
         "measured": 1,
         "input_tokens": 120,
         "cached_input_tokens": 70,

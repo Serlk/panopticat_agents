@@ -289,3 +289,186 @@ async def test_desktop_session_is_private(e):
                 assert (await native.get("/api/monitor")).status_code == 401
                 assert (await ipc.call("desktop_session", {}))["cookie"] != cookie
                 assert cookie not in json.dumps(e.events())
+
+
+@run
+async def test_heartbeat_requires_live_process_and_skips_redundant_writes(e):
+    import asyncio
+    import sqlite3
+    from contextlib import closing
+
+    import httpx
+
+    from worker.center import ORIGIN, app_for
+    from worker.rag_compare import database_version
+
+    e.db.execute("INSERT INTO heartbeat VALUES(1,9999999999)")
+    app = app_for(e, live=True)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url=ORIGIN,
+        headers={"Origin": ORIGIN},
+    ) as c:
+        assert (await c.get("/health")).status_code == 503
+        with closing(sqlite3.connect(e.root / "state.sqlite")) as watcher:
+            pulse = asyncio.create_task(ipc.heartbeat(e))
+            await asyncio.sleep(0)
+            try:
+                assert (await c.get("/health")).status_code == 200
+                assert [
+                    tuple(row) for row in watcher.execute("SELECT pid FROM heartbeat")
+                ] == [(os.getpid(),)]
+                before = database_version(e.db), database_version(watcher)
+                ipc.pulse(e)
+                assert before == (database_version(e.db), database_version(watcher))
+                code = (await c.post("/api/session", json={})).json()["code"]
+                e.pair({"code": code, "role": "read"})
+                stamp, tick, committed = e.daemon_beat
+                with patch("worker.center.load", return_value=e.cfg):
+                    assert (await c.get("/api/monitor")).json()["heart"] == stamp
+                e.daemon_beat = (stamp, tick, committed - 16)
+                assert (await c.get("/health")).status_code == 503
+                e.daemon_beat = (stamp + 3600, tick - 16, committed)
+                assert (await c.get("/health")).status_code == 503
+            finally:
+                pulse.cancel()
+                await asyncio.gather(pulse, return_exceptions=True)
+            assert e.daemon_beat is None
+            assert (await c.get("/health")).status_code == 503
+            assert not e.db.in_transaction
+
+
+@run
+async def test_pulse_rejects_read_only_store(e):
+    import sqlite3
+
+    import pytest
+
+    e.db.execute("PRAGMA query_only=ON")
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            await ipc.heartbeat(e)
+        assert e.daemon_beat is None
+        assert not e.db.in_transaction
+    finally:
+        e.db.execute("PRAGMA query_only=OFF")
+
+
+def test_heartbeat_write_boundary_and_atomic_failure(e):
+    import sqlite3
+
+    import pytest
+
+    for tick in (0, 4, 8, 12, 16, 20):
+        ipc.pulse(e, lambda tick=tick: tick)
+        assert e.daemon_beat[2] == (0 if tick < 12 else 12)
+    last = e.daemon_beat
+    e.db.execute("INSERT INTO heartbeat VALUES(-1,1)")
+    previous = list(e.db.execute("SELECT * FROM heartbeat ORDER BY pid"))
+    e.db.execute("""CREATE TRIGGER stop_beat BEFORE INSERT ON heartbeat
+        BEGIN SELECT RAISE(ABORT,'write refused'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="write refused"):
+        ipc.pulse(e, lambda: 24)
+    assert e.daemon_beat == last
+    assert list(e.db.execute("SELECT * FROM heartbeat ORDER BY pid")) == previous
+    assert not e.db.in_transaction
+
+
+@run
+async def test_live_heartbeat_external_writer_yields_and_recovers(e):
+    import asyncio
+    import sys
+
+    import httpx
+
+    from worker.center import ORIGIN, app_for
+
+    app = app_for(e, live=True)
+    with_writer = """
+import sqlite3,sys
+db = sqlite3.connect(sys.argv[1],isolation_level=None)
+db.execute("BEGIN IMMEDIATE")
+print("locked",flush=True)
+sys.stdin.readline()
+db.rollback()
+db.close()
+"""
+    other = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-I",
+        "-B",
+        "-c",
+        with_writer,
+        str(e.root / "state.sqlite"),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    pulse = None
+    try:
+        assert await asyncio.wait_for(other.stdout.readline(), 5) == b"locked\n"
+        timeout = e.db.execute("PRAGMA busy_timeout").fetchone()[0]
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url=ORIGIN
+        ) as c:
+            pulse = asyncio.create_task(ipc.heartbeat(e))
+            await asyncio.sleep(0)
+            assert not pulse.done() and e.daemon_beat is None
+            assert not e.db.in_transaction
+            assert e.db.execute("PRAGMA busy_timeout").fetchone()[0] == timeout
+            assert (await c.get("/health")).status_code == 503
+            other.stdin.close()
+            assert await asyncio.wait_for(other.wait(), 5) == 0
+            async with asyncio.timeout(4):
+                while e.daemon_beat is None and not pulse.done():
+                    await asyncio.sleep(0.01)
+            assert (await c.get("/health")).status_code == 200
+            assert e.db.execute("PRAGMA busy_timeout").fetchone()[0] == timeout
+    finally:
+        other.stdin.close()
+        await other.wait()
+        if pulse:
+            pulse.cancel()
+            await asyncio.gather(pulse, return_exceptions=True)
+
+
+@run
+async def test_busy_pulse_deadline_and_cancellation(e):
+    import asyncio
+    import sqlite3
+    from contextlib import closing
+
+    import pytest
+
+    with closing(sqlite3.connect(e.root / "state.sqlite")) as other:
+        other.execute("BEGIN IMMEDIATE")
+        e.db.execute("PRAGMA busy_timeout=35")
+        with pytest.raises(ipc.WriterBusy):
+            await asyncio.wait_for(ipc.heartbeat(e), 1)
+        assert e.db.execute("PRAGMA busy_timeout").fetchone()[0] == 35
+        e.db.execute("PRAGMA busy_timeout=3000")
+        pulse = asyncio.create_task(ipc.heartbeat(e))
+        await asyncio.sleep(0)
+        pulse.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pulse
+        assert e.db.execute("PRAGMA busy_timeout").fetchone()[0] == 3000
+        assert e.daemon_beat is None
+        assert not e.db.in_transaction
+        other.rollback()
+    ipc.pulse(e)
+    assert e.daemon_beat
+
+
+@run
+async def test_busy_pulse_does_not_retry_after_late_wakeup(e):
+    import pytest
+
+    with (
+        patch.object(ipc, "time") as clock,
+        patch.object(ipc, "pulse", side_effect=[ipc.WriterBusy(), None]) as attempt,
+    ):
+        clock.monotonic.side_effect = [100, 100.1, 104]
+        with pytest.raises(ipc.WriterBusy):
+            await ipc.bounded_pulse(e)
+        assert attempt.call_count == 1
+        assert e.daemon_beat is None

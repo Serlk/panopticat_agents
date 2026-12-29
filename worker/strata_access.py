@@ -74,35 +74,102 @@ def resolve(e, pid):
     return ReadRoot(root, layout, hashlib.sha256(trees.pack(parts)).hexdigest())
 
 
-def enroll(e):
+def verified_root(e, pid, access):
+    """Independent pre-existing evidence for an owner-requested repin only."""
+    from . import cloud
+    from .admin import identity
+
+    root = access.root
+    if (
+        not (root / ".git").is_dir()
+        or access.layout.directory != root / ".git"
+        or access.layout.common != root / ".git"
+    ):
+        return False
+    grant = e.cfg.allowed_projects.get(pid)
+    if grant:
+        return (
+            grant.root == root
+            and bool(grant.identity)
+            and grant.identity == identity(root)
+        )
+    return e.providers.read("cloud-root/" + pid) == cloud._root(e, pid)[1]
+
+
+def enroll(e, provider="strata", *, revalidate=False, preview=False):
     results = {"granted": 0, "archived": 0, "unavailable": 0}
-    require(e.cfg.strata.enabled, "Strata disabled")
+    require(provider in ("strata", "p100"), "unsupported provider")
+    require(provider != "strata" or e.cfg.strata.enabled, "Strata disabled")
     with e.transaction():
         for pid, archived in list(e.db.execute("SELECT id,archived FROM registry")):
             if archived:
                 results["archived"] += 1
                 continue
             try:
+                from .admin import identity
+                from .profiles import stored
+
+                p = stored(e, pid)[1]
+                require(
+                    p.lifecycle_stage != "ARCHIVED"
+                    and provider not in p.forbidden_providers
+                    and (p.allowed_providers is None or provider in p.allowed_providers)
+                    and provider in p.role_providers.get("researcher", [provider]),
+                    "profile disallows provider",
+                )
                 access = resolve(e, pid)
-                record = e.providers.read("strata-root/" + pid)
+                require(
+                    not os.path.lexists(e.root / ("deny-" + identity(access.root))),
+                    "denied",
+                )
+                record = e.providers.read(provider + "-root/" + pid)
                 require(not record.get("revoked"), "revoked")
                 prior = record.get("pin")
-                require(not prior or prior == access.pin, "replaced root")
-                grant = e.cfg.allowed_projects.get(pid)
-                if grant and grant.identity:
-                    from .admin import identity
+                changed = bool(prior and prior != access.pin)
+                other = e.providers.read(
+                    ("strata" if provider == "p100" else "p100") + "-root/" + pid
+                )
+                if revalidate and not prior and not other.get("pin"):
+                    # Existing independent pins must not be bypassed just because
+                    # both local providers are new to this registration.
+                    from . import cloud
 
+                    anchor = e.providers.read("cloud-root/" + pid)
+                    if anchor:
+                        require(anchor == cloud._root(e, pid)[1], "replaced root")
+                if changed or (other.get("pin") and other["pin"] != access.pin):
+                    require(
+                        revalidate and verified_root(e, pid, access), "replaced root"
+                    )
+                grant = e.cfg.allowed_projects.get(pid)
+                if grant:
+                    require(
+                        provider != "strata"
+                        or "strata_readonly" not in grant.model_fields_set
+                        or grant.strata_readonly,
+                        "explicit Strata denial",
+                    )
                     require(
                         grant.root == access.root
-                        and identity(grant.root) == grant.identity,
+                        and (
+                            not grant.identity or identity(grant.root) == grant.identity
+                        ),
                         "replaced root",
                     )
             except (OSError, ValueError, RuntimeError):
                 results["unavailable"] += 1
                 continue
-            if not prior:
-                e.providers.save("strata-root/" + pid, pin=access.pin)
-                e.emit("STRATA_READ_GRANTED", project=pid, source="local")
+            if changed:
+                results["revalidated"] = results.get("revalidated", 0) + 1
+            if (not prior or changed) and not preview:
+                require(resolve(e, pid).pin == access.pin, "project changed")
+                e.providers.save(provider + "-root/" + pid, pin=access.pin)
+                e.emit(
+                    provider.upper()
+                    + ("_READ_REVALIDATED" if changed else "_READ_GRANTED"),
+                    project=pid,
+                    source="local",
+                )
             results["granted"] += 1
     return results
 
@@ -126,13 +193,58 @@ def access(e, pid, shared=None):
         ),
         "Strata project grant required",
     )
+    from . import cloud
+    from .admin import identity
+
+    require(not os.path.lexists(e.root / ("deny-" + identity(x.root))), "denied")
+    excluded = set(cloud.exclusions(x.root, pid))
+    if x.layout.repository_type == "linked":
+        main = x.layout.common.parent
+        parent = e.db.execute(
+            "SELECT id FROM registry WHERE root=?", (str(main),)
+        ).fetchone()
+        require(
+            parent
+            and not e.archived(parent[0])
+            and not e.providers.read("strata-root/" + parent[0]).get("revoked")
+            and not os.path.lexists(e.root / ("deny-" + identity(main))),
+            "parent denied",
+        )
+        parent_id = parent[0]
+        from .profiles import stored
+
+        parent_profile = stored(e, parent_id)[1]
+        require(
+            "strata" not in parent_profile.forbidden_providers
+            and (
+                parent_profile.allowed_providers is None
+                or "strata" in parent_profile.allowed_providers
+            )
+            and parent_profile.lifecycle_stage not in ("ARCHIVED", "PAUSED")
+            and "strata" in parent_profile.role_providers.get("researcher", ["strata"]),
+            "parent denied",
+        )
+        excluded.update(cloud.exclusions(main, parent_id))
+        if parent_grant := e.cfg.allowed_projects.get(parent_id):
+            require(
+                parent_grant.root == main
+                and (
+                    not parent_grant.identity or parent_grant.identity == identity(main)
+                )
+                and (
+                    parent_grant.strata_readonly
+                    or "strata_readonly" not in parent_grant.model_fields_set
+                ),
+                "invalid parent grant",
+            )
+            excluded.update(parent_grant.exclude)
     if shared:
         # A Codex handoff is per job. It never writes a persistent grant.
         require(shared.root == x.root, "different handoff root")
-        return ReadRoot(x.root, x.layout, x.pin, tuple(shared.exclude))
+        return ReadRoot(
+            x.root, x.layout, x.pin, tuple(sorted(excluded.union(shared.exclude)))
+        )
     if grant:
-        from .admin import identity
-
         require(
             grant.root == x.root
             and (not grant.identity or identity(grant.root) == grant.identity),
@@ -142,13 +254,13 @@ def access(e, pid, shared=None):
             x.root,
             x.layout,
             x.pin,
-            tuple(grant.exclude),
+            tuple(sorted(excluded.union(grant.exclude))),
             tuple(grant.providers),
             grant.safe_only,
             True,
             grant.strata_codex_fallback,
         )
-    return x
+    return ReadRoot(x.root, x.layout, x.pin, tuple(sorted(excluded)))
 
 
 def revision(x):

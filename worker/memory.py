@@ -1,7 +1,6 @@
 """Bounded local retrieval. Only hashes and embeddings persist, never search text."""
 
 import asyncio
-import base64
 import hashlib
 import json
 import math
@@ -20,16 +19,23 @@ from pydantic import Field, StrictBool
 from . import (
     catalogs,
     context,
+    embedding_profiles,
     file_view,
+    folder_index,
     git_safe,
+    lab_workloads,
     local_order,
     profiles,
     registry,
     retrieval,
+    semantic_backends,
+    semantic_cache,
 )
 from . import memory_sources as sources
 from .events import public
-from .local_encoder import LIMIT, REVISION
+from .lab_fusion import contribution as contribution  # noqa: PLC0414
+from .lab_fusion import fusion_rank as fusion_rank  # noqa: PLC0414
+from .local_encoder import REVISION
 from .memory_terms import DESCRIPTIONS, passages, terms
 from .policy import SENSITIVE_PATTERN, Strict, require
 
@@ -66,6 +72,8 @@ class Search(Strict):
     query: str = Field(min_length=1, max_length=240)
     action: Kind = "search"
     semantic: bool = True
+    explain: StrictBool = False
+    embedding_profile: str | None = Field(default=None, max_length=48)
     working: bool = False
     generate: StrictBool = False
     auto_answer: StrictBool = False
@@ -243,6 +251,8 @@ def balanced(rows, limit):
 
 
 def head(git):
+    if isinstance(git, folder_index.Snapshot):
+        return git.head()
     rev = git.git("rev-parse", "--verify", "HEAD^{commit}").decode("ascii").strip()
     require(git_safe.HASH.fullmatch(rev), "invalid revision")
     return rev
@@ -318,13 +328,20 @@ def repository(
     rev = head(git)
     candidates = []
     types = CODE | DOCS if client else CODE | DOCS | sources.FORMATS
-    for name, oid, size in file_view.entries(git, exclude, game, rev):
+    folder = isinstance(git, folder_index.Snapshot)
+    if folder:
+        require(not client, "local only")
+        working = False
+    for name, oid, size in (
+        git.entries() if folder else file_view.entries(git, exclude, game, rev)
+    ):
         p = PurePosixPath(name)
         if (
             len(name) > 220
             or not safe(name)
             or (not working and not 0 < size <= file_view.PREVIEW)
-            or any(
+            or not folder
+            and any(
                 x.startswith(".") or x in ("node_modules", "target", "dist", "vendor")
                 for x in p.parts
             )
@@ -388,6 +405,13 @@ def repository(
         batch.append(entry)
         size += entry[2]
     rows = []
+    if folder:
+        for name, oid, n in batch:
+            rows.extend(
+                r | {"local_digest": oid}
+                for r in describe(name, git.read(name, oid, n), rev, query)
+            )
+        return rev, rows, bool(git.skipped or len(batch) < len(candidates)), {}
     if batch:
         raw = git.git(
             "cat-file",
@@ -485,24 +509,23 @@ def observations(e, pid, p, client):
                 status=job["status"],
             )
         )
+    return rows + skill_observations(e, p, client)
+
+
+def skill_observations(e, p, client, *, index=None):
+    rows = []
     try:
-        catalog = context.skill_catalog(e, p)
+        index = index or context.catalog(e, p)
     except (ValueError, OSError, RuntimeError, KeyError):
         return rows
     for agent in ("shared", "codex", "kimi"):
         if agent == "kimi" and (client or not p.kimi_enabled):
             continue
-        for name in catalog[agent]:
-            if name in profiles.GLOBAL:
-                continue
-            f = context.catalog_path(e, p, agent, name)
-            if safe(name):
+        for name, entry in index.entries.items():
+            if entry.scope == agent and safe(name):
                 rows.append(
                     item(
-                        "skill",
-                        name + " " + f.read_text().splitlines()[2][12:],
-                        scope=agent,
-                        skill=name,
+                        "skill", name + " " + entry.description, scope=agent, skill=name
                     )
                 )
     return rows
@@ -583,24 +606,71 @@ def unpack(blob):
 
 
 async def embed(inputs):
-    result = await local_order.exchange({"op": "memory-v1", "inputs": inputs})
-    require(
-        isinstance(result, dict)
-        and set(result) == {"revision", "vectors", "peak"}
-        and result["revision"] == REVISION
-        and type(result["peak"]) is int
-        and 0 < result["peak"] <= LIMIT
-        and isinstance(result["vectors"], list)
-        and len(result["vectors"]) == len(inputs),
-        "bad embeddings",
+    return await semantic_backends.ENCODER.embed_batch(
+        inputs, space=embedding_profiles.SPACE
     )
-    out = []
-    for encoded in result["vectors"]:
-        require(isinstance(encoded, str) and len(encoded) == 1368, "invalid embedding")
-        blob = base64.b64decode(encoded, validate=True)
-        unpack(blob)
-        out.append(blob)
-    return out
+
+
+async def pre_dispatch(e, pid, pin, rev, client):
+    current, _, git, _ = folder_index.source(e, pid, client)
+    require(current == pin and await bounded_read(head, git) == rev, "stale revision")
+    if getattr(e, "live_memory_config", False):
+        from .policy import load
+
+        require(load().model_dump() == e.cfg.model_dump(), "policy changed")
+    require(
+        embedding_profiles.compatible(e)
+        and folder_index.source(e, pid, client)[0] == pin
+        and local_order.enabled(e),
+        "scope changed",
+    )
+    if e.options()["paused"]:
+        from .lab_workloads import Busy
+
+        raise Busy()
+
+
+async def leased_embed(
+    e,
+    inputs,
+    *,
+    priority=1,
+    scope=None,
+    guard=None,
+    tally=None,
+    before_send=None,
+    sliceable=False,
+    join_key=None,
+):
+    from . import semantic_queue
+
+    return await semantic_queue.execute(
+        e,
+        inputs,
+        scope=scope,
+        priority=priority,
+        guard=guard,
+        tally=tally,
+        before_send=before_send,
+        sliceable=sliceable,
+        join_key=join_key,
+    )
+
+
+async def cached_embed(
+    e, pid, pin, rev, query, documents, *, scope, profile=None, verify=None
+):
+    return await semantic_cache.vectors(
+        e,
+        pid,
+        pin,
+        rev,
+        query,
+        documents,
+        scope=scope,
+        profile=profile or embedding_profiles.CATALOG["generic"],
+        verify=verify,
+    )
 
 
 def allowed(row, req):
@@ -627,6 +697,7 @@ async def bounded_read(func, *args):
 async def search(
     e, pid, req, *, client=False, background=False, launcher=False, auto=False
 ):
+    folder_index.key(pid)
     query = req.query.strip()
     require(safe(query) and (not client or req.agent == "codex"), "unsafe query")
     require(
@@ -638,10 +709,6 @@ async def search(
     e.memory_busy = busy
     scans = getattr(e, "memory_background", {})
     e.memory_background = scans
-    if not background and e.cfg.agent_rag:
-        from . import atlas
-
-        atlas.interactive(e)
     if not background and pid in scans:
         # A foreground user should not get a spurious failure every time the
         # background index owns their project. Never race two active readers.
@@ -656,7 +723,14 @@ async def search(
         scans[pid] = asyncio.Event()
     started = time.monotonic()
     try:
-        report = await retrieve(e, pid, req, query, client, background, launcher, auto)
+        folder = not client and not background and folder_index.available(e, pid)
+        namespace = folder_index.key(pid) if folder else pid
+        report = await retrieve(
+            e, namespace, req, query, client, background, launcher, auto
+        )
+        if folder:
+            report["project"] = pid
+            report["source_kind"] = "folder"
         if not background:
             route = report["route"]
             e.emit(
@@ -710,18 +784,50 @@ def shortlist(rows, hits, question):
     return list(dict.fromkeys([*islice(first.values(), 5), *order]))
 
 
-async def retrieve(e, pid, req, query, client, background, launcher, auto):
+async def retrieve(
+    e, pid, req, query, client, background, launcher, auto, *, evaluation=None
+):
     require(
         not launcher or (not client and not background and req.action == "search"),
         "invalid launcher request",
     )
-    pin, p, git, game = scope(e, pid, client)
+    pin, p, git, game = folder_index.source(e, pid, client)
+    folder = isinstance(git, folder_index.Snapshot)
+    if folder:
+        require(
+            not client
+            and not background
+            and req.action not in ("skills", "similar_issues"),
+            "local files only",
+        )
     require(
         not req.working
         or (not client and not background and req.action in ("search", "context")),
         "working copy is UI only",
     )
     parsed = terms(query)
+    if evaluation is not None:
+        # Private evaluation of HEAD retrieval only. Never read pinned overlays,
+        # task history or inventory catalogs, generate answers or persist queries.
+        require(
+            launcher
+            and not (
+                auto
+                or folder
+                or req.working
+                or req.generate
+                or req.auto_answer
+                or parsed.inventory
+                or parsed.count
+            )
+            and req.explain
+            and req.semantic
+            and req.action == "search",
+            "unsupported evaluation",
+        )
+    profile_choice = embedding_profiles.resolve(
+        p, req.action, query, req.embedding_profile
+    )
     smart = req.auto_answer and parsed.question
     local_rows = []
     fingerprint = ""
@@ -731,7 +837,8 @@ async def retrieve(e, pid, req, query, client, background, launcher, auto):
         return sources.pinned(e.root, git.repo.root, pid, pin[4], game, query)
 
     if (
-        not (client or background)
+        evaluation is None
+        and not (client or background or folder)
         and req.action == "search"
         and (
             req.working
@@ -743,13 +850,13 @@ async def retrieve(e, pid, req, query, client, background, launcher, auto):
     ):
         local_rows, fingerprint, stale = await bounded_read(read_local)
     isolated = bool(local_rows) and not req.working
-    wants = (req.generate or smart) and not isolated
+    wants = (req.generate or smart) and not (isolated or folder)
     catalog = []
     catalog_stamp = ""
     if (
         parsed.inventory
         and req.action == "search"
-        and not (client or background or req.working or isolated)
+        and not (client or background or req.working or isolated or folder)
     ):
         rev = await bounded_read(head, git)
         try:
@@ -801,7 +908,7 @@ async def retrieve(e, pid, req, query, client, background, launcher, auto):
         docs = [r for r in docs if r["kind"] != "commit"]
     records = (
         []
-        if req.working or launcher or wants or isolated
+        if req.working or launcher or wants or isolated or folder
         else observations(e, pid, p, client)
     )
     if not (client or background or isolated or catalog):
@@ -850,18 +957,26 @@ async def retrieve(e, pid, req, query, client, background, launcher, auto):
         ranked = sorted(eligible, key=lambda r: -relevance(r, query, parsed))
         front = [r for r in ranked[: MAX_ROWS // 2] if relevance(r, query, parsed) > 0]
         rows = front + balanced(ranked[len(front) :], MAX_ROWS - len(front))
+    compatible = embedding_profiles.compatible(e)
     hits = {} if background else await bounded_read(lexical, query, rows)
     keys = [sha(VERSION + text_for(row)) for row in rows]
     stored = {}
-    for key, blob in e.db.execute(
-        "SELECT digest,vector FROM memory_vectors WHERE project=? AND digest IN (SELECT value FROM json_each(?))",
-        (pid, json.dumps(keys)),
-    ):
+    vectors_for_rows = (
+        ((k, evaluation.vectors[k]) for k in set(keys) if k in evaluation.vectors)
+        if evaluation is not None
+        else e.db.execute(
+            "SELECT digest,vector FROM memory_vectors WHERE project=? AND digest IN (SELECT value FROM json_each(?))",
+            (pid, json.dumps(keys)),
+        )
+    )
+    for key, blob in vectors_for_rows:
         try:
             unpack(blob)
         except ValueError:
             continue
         stored[key] = blob
+    if not compatible:
+        stored.clear()
     additions = {}
     state = "TEXT"
     scores = {}
@@ -878,11 +993,17 @@ async def retrieve(e, pid, req, query, client, background, launcher, auto):
     question = parsed.question and not (client or background)
     inferred = None
     if (
-        not (list_answer or stated)
+        compatible
+        and not (list_answer or stated)
         and (req.semantic or auto or req.generate or (smart and not direct))
         and local_order.enabled(e)
     ):
-        state = "BUSY" if local_order.NPU.locked() else "OFFLINE"
+        state = (
+            "BUSY"
+            if local_order.NPU.locked()
+            and (background or not getattr(e, "semantic_running", False))
+            else "OFFLINE"
+        )
         if state != "BUSY" and local_order.present() and not e.options()["paused"]:
             order = shortlist(rows, hits, question)
             facets = list(
@@ -908,7 +1029,37 @@ async def retrieve(e, pid, req, query, client, background, launcher, auto):
             if inputs:
                 try:
                     async with asyncio.timeout(30):
-                        vectors = await embed(inputs)
+                        if evaluation is not None:
+                            vectors = await leased_embed(
+                                e,
+                                inputs,
+                                priority=2,
+                                guard=lambda: evaluation.guard(pin, rev),
+                            )
+                            cached = False
+                        elif background or req.working or isolated:
+                            vectors = await leased_embed(
+                                e,
+                                inputs,
+                                priority=2 if background else 0,
+                                guard=lambda: pre_dispatch(e, pid, pin, rev, client),
+                            )
+                            cached = False
+                        else:
+                            vectors, cached = await cached_embed(
+                                e,
+                                pid,
+                                pin,
+                                rev,
+                                query,
+                                inputs[1:],
+                                profile=profile_choice,
+                                scope="mcp"
+                                if client
+                                else "launcher"
+                                if launcher
+                                else "panel",
+                            )
                     if not background:
                         q = unpack(vectors.pop(0))
                     if facets:
@@ -916,16 +1067,20 @@ async def retrieve(e, pid, req, query, client, background, launcher, auto):
                         del vectors[-len(facets) :]
                     additions = dict(zip(missing, vectors, strict=True))
                     stored.update(additions)
-                    state = "NPU"
+                    state = "CACHE" if cached else "NPU"
+                except lab_workloads.Busy:
+                    state = "BUSY"
                 except (ValueError, TypeError, TimeoutError, OSError, RecursionError):
                     state = "OFFLINE"
-            if state == "NPU" and not background:
+            if state in ("NPU", "CACHE") and not background:
                 scores = {
                     i: math.sumprod(q, unpack(stored[k]))
                     for i, k in enumerate(keys)
                     if k in stored
                 }
-    if req.working:
+    if scores or additions:
+        require(embedding_profiles.compatible(e), "embedding space changed")
+    if req.working and not folder:
         await bounded_read(check_working, git, files)
     if catalog:
         require(
@@ -938,18 +1093,19 @@ async def retrieve(e, pid, req, query, client, background, launcher, auto):
             (await bounded_read(read_local))[1] == fingerprint, "changed local source"
         )
     # Re-check all sources after the slow boundary. Never return a stale match.
-    current, _, other, _ = scope(e, pid, client)
+    current, _, other, _ = folder_index.source(e, pid, client)
     require(current == pin and await bounded_read(head, other) == rev, "stale revision")
     if getattr(e, "live_memory_config", False):
         from .policy import load
 
         fresh = load()
         require(fresh.model_dump() == e.cfg.model_dump(), "configuration changed")
-    current, profile, _, _ = scope(e, pid, client)
+    current, profile, _, _ = folder_index.source(e, pid, client)
     require(
         current == pin
         and (
-            req.working
+            folder
+            or req.working
             or launcher
             or wants
             or isolated
@@ -958,7 +1114,10 @@ async def retrieve(e, pid, req, query, client, background, launcher, auto):
         "stale memory",
     )
     if (
-        (not launcher or wants)
+        compatible
+        and embedding_profiles.compatible(e)
+        and not folder
+        and (not launcher or wants)
         and not (req.working or isolated or list_answer or counting)
         and (req.semantic or wants)
         and local_order.enabled(e)
@@ -1018,28 +1177,26 @@ async def retrieve(e, pid, req, query, client, background, launcher, auto):
             if inferred in options and scores.get(i, 0) >= 0.35:
                 row["suggestion"] = options[inferred]
 
-    def ranking(i):
-        lexical_score = hits.get(i, 0)
-        similarity = max(0, scores.get(i, 0))
-        if question and state == "NPU" and lexical_score < 3:
-            return (
-                min(1.0, lexical_score) * 0.45
-                + similarity * 2
-                + 0.20 * ("suggestion" in rows[i])
+    rank = fusion_rank(rows, hits, scores, question, state)
+    # A preference resolves score ties only. Never remove a literal or direct answer.
+    if profile_choice.preferred and not (question or counting or list_answer):
+        rank.sort(
+            key=lambda i: (
+                -contribution(
+                    rows[i], hits.get(i, 0), scores.get(i, 0), question, state
+                ),
+                rows[i]["kind"] not in profile_choice.preferred,
             )
-        return lexical_score + similarity
-
-    rank = sorted(
-        (i for i in range(len(rows)) if i in hits or scores.get(i, -1) >= 0.35),
-        key=lambda i: -ranking(i),
-    )
+        )
+    initial = {i: j for j, i in enumerate(rank, 1)} if req.explain else {}
     answering = (
         question
         and req.action == "search"
         and (launcher or req.auto_answer or req.generate or req.working or req.semantic)
     )
+    rerank_info = None
     if (answering or counting) and not list_answer:
-        rank = retrieval.select_evidence(rows, rank, parsed, scores)
+        rank, rerank_info = semantic_backends.rerank(rows, rank, parsed, scores)
     if req.action == "related":
         rank = [i for i in rank if rows[i]["text"].casefold() != query.casefold()]
     if req.action == "context":
@@ -1079,9 +1236,19 @@ async def retrieve(e, pid, req, query, client, background, launcher, auto):
                 else "semantic",
             )
         )
+        if req.explain:
+            result[-1]["evidence"] = {
+                "lexical": hits.get(i),
+                "cosine": scores.get(i),
+                "fusion": contribution(
+                    rows[i], hits.get(i, 0), scores.get(i, 0), question, state
+                ),
+                "before_evidence": initial.get(i),
+                "preferred_kind": row["kind"] in profile_choice.preferred,
+            }
     answer = None
     route = {"strata": "SKIPPED", "result": "MATCHES"}
-    if isolated or (local_rows and req.working):
+    if folder or isolated or (local_rows and req.working):
         route["result"] = "LOCAL"
     table = [r for r in eligible if r.get("table_row")]
     if list_answer:
@@ -1137,8 +1304,25 @@ async def retrieve(e, pid, req, query, client, background, launcher, auto):
         route["result"] = answer["status"]
     return {
         **({"answer": answer} if answer else {}),
+        **(
+            {
+                "embedding": {
+                    "profile": profile_choice.id,
+                    "space": embedding_profiles.SPACE,
+                    "model": embedding_profiles.MODEL,
+                    "revision": REVISION,
+                    "strategy": "hybrid" if scores else "lexical",
+                    "reranker": rerank_info,
+                    "evidence_rerank": bool(
+                        (answering or counting) and not list_answer
+                    ),
+                }
+            }
+            if req.explain
+            else {}
+        ),
         "route": route,
-        "local_source": bool(local_rows),
+        "local_source": folder or bool(local_rows),
         "local_stale": stale,
         "project": pid,
         "working": req.working,
@@ -1211,6 +1395,9 @@ def mount(app, e, auth, config):
         auth.check(r, True)
         config()
         try:
+            from . import query_stats
+
+            started = time.monotonic()
             task = asyncio.create_task(search(e, pid, body))
             try:
                 while not task.done():
@@ -1223,6 +1410,16 @@ def mount(app, e, auth, config):
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
             auth.check(r, True)
+            query_stats.record(
+                e,
+                pid,
+                "panel",
+                body.action,
+                body.query,
+                result,
+                started,
+                local=body.working or bool(result.get("local_source")),
+            )
             return result
         except (ValueError, OSError, KeyError, RuntimeError, sqlite3.Error):
             raise HTTPException(409, "Unavailable or changed project") from None

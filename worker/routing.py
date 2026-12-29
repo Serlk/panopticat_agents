@@ -3,16 +3,20 @@
 import time
 from collections import Counter
 
-from . import context, registry, toolset
+from . import context, registry, routing_scope, skill_graph, toolset
 from . import profiles as pf
 from .policy import Limits, require
-from .store import UNSATISFIED
+from .store import dependency_failed, dependency_ready
 
 
 def rule_for(p, cat):
     if cat in pf.OWNED:
-        return pf.Rule(
-            preferred_agent="codex", allowed_agents=["codex"], parallelizable=False
+        return p.routing.get(cat, pf.Rule()).model_copy(
+            update={
+                "preferred_agent": "codex",
+                "allowed_agents": ["codex"],
+                "parallelizable": False,
+            }
         )
     template = pf.templates()[p.project_type]
     if cat in p.routing:
@@ -34,23 +38,46 @@ def decide(
     dependencies=(),
     required_tools=(),
     required_skills=(),
+    revision=None,
+    shared=False,
+    access=None,
 ):
     rule = rule_for(p, cat)
     v = values or pf.effective(e, p)["values"]
     options = e.options()
     skills = set(rule.required_skills) | set(required_skills)
     needed = set(rule.required_tools) | set(required_tools)
-    selected = context.selected(e, p, cat, skills)
-    codex = context.selected(e, p, cat, skills, "codex")
-    candidates = [s for s in (selected, codex) if skills <= s.keys()]
+    catalog = context.catalog(e, p)
+    bundles, versions = {}, {}
+    for k in ("kimi", "codex"):
+        bundles[k], active = context.scoped_bundle(
+            e, p, catalog, cat, skills, k, revision=revision
+        )
+        if active:
+            versions[k] = active.digest
+    # Freeze all explicit prerequisites. The static reader and reuse proof
+    # consume the same contract even after a provider handoff.
+    skills = set(skill_graph.closure(p.skill_policy, skills))
+    selected, codex = bundles["kimi"].hashes, bundles["codex"].hashes
+    # A default skill may have a prerequisite specific to this provider.
+    reads = {
+        k: sorted(names)
+        for k, b in bundles.items()
+        if (names := context.prerequisites(p, b.hashes) - skills)
+    }
+    blocked = {k: b.blocked for k, b in bundles.items() if b.blocked}
+    candidates = {k for k, b in bundles.items() if not b.blocked and not b.missing}
     ready = context.tools(v["tools"])
     b = e.availability()
-    history = [t for t in e.all() if t["project"] == p.project_id]
+    scope = routing_scope.current(e, p.project_id, shared=shared, access=access)
+    history = e.routing_jobs(p.project_id, cat, scope=scope)
     active = sum(t["status"] == "RUNNING" for t in history)
     recent = [
         t
         for t in history
-        if t.get("category") == cat
+        if scope
+        and scope.matches(t)
+        and t.get("category") == cat
         and t["status"] in {"FAILED", "APPLIED", "COMPLETED", "REJECTED"}
     ][:6]
     safe = bool(
@@ -72,7 +99,7 @@ def decide(
         (not p.kimi_enabled or "kimi" not in rule.allowed_agents, "project_policy"),
         (options["pause_kimi"] or options["force_codex"], "local_routing"),
         (b["state"] == "OPEN" or b["probe"], b["reason"] or "probe"),
-        (not candidates, "missing_skill"),
+        (not candidates, "skill_policy" if blocked else "missing_skill"),
         (
             needed
             - set(ready["available"])
@@ -80,7 +107,7 @@ def decide(
             "missing_tool",
         ),
         (
-            any(e.get(k)["status"] in UNSATISFIED for k in dependencies),
+            any(dependency_failed(e.get(k)) for k in dependencies),
             "dependency",
         ),
         (
@@ -104,17 +131,13 @@ def decide(
         if condition:
             owner, reason = "codex", why
             break
-    if (
-        owner == "kimi"
-        and not skills <= selected.keys()
-        and reason == "profile_preference"
-    ):
+    if owner == "kimi" and "kimi" not in candidates and reason == "profile_preference":
         owner, reason = "codex", "skill_scope"
     if (
         owner == "codex"
         and reason == "profile_preference"
-        and not skills <= codex.keys()
-        and skills <= selected.keys()
+        and "codex" not in candidates
+        and "kimi" in candidates
         and "kimi" in rule.allowed_agents
     ):
         owner, reason = "kimi", "skill_scope"
@@ -131,6 +154,9 @@ def decide(
         "safe": safe,
         "selected": selected,
         "codex_selected": codex,
+        **({"skill_versions": versions} if versions else {}),
+        **({"skill_reads": reads} if reads else {}),
+        **({"skill_blocks": blocked} if blocked else {}),
         "parallel": rule.parallelizable,
         "tools": ready["available"],
         "required_tools": sorted(needed),
@@ -140,14 +166,19 @@ def decide(
     }
 
 
-def snapshot(e, j):
-    version, p = pf.stored(e, j.project)
-    values = pf.effective(e, p, j.restrictions)["values"]
-    cat = j.category or {
+def default_category(kind):
+    """Category fallback shared by scheduling and isolated rule replay."""
+    return {
         "research": "research",
         "plan": "source_analysis",
         "analyze": "source_analysis",
-    }.get(j.kind, "routine_implementation")
+    }.get(kind, "routine_implementation")
+
+
+def snapshot(e, j, *, revision=None, shared=False, access=None):
+    version, p = pf.stored(e, j.project)
+    values = pf.effective(e, p, j.restrictions)["values"]
+    cat = j.category or default_category(j.kind)
     for dep in j.depends_on:
         require(e.task(dep)["project"] == j.project, "foreign dependency")
     result = decide(
@@ -160,6 +191,9 @@ def snapshot(e, j):
         dependencies=j.depends_on,
         required_tools=j.required_tools,
         required_skills=j.required_skills,
+        revision=revision,
+        shared=shared,
+        access=access,
     )
     if j.provider == "strata":
         require(
@@ -220,14 +254,14 @@ def execution(e, t):
     return cfg
 
 
-def changed(e, t):
+def changed(e, t, *, checked_revision=None):
     frozen = t.get("profile")
     version, p = pf.stored(e, t["project"])
     if not frozen:
         return bool(version)
     owner = t.get("owner")
     if owner in ("codex", "kimi") and not context.matches_selection(
-        e, p, frozen, owner
+        e, p, frozen, owner, checked_revision=checked_revision
     ):
         return True
     if frozen["version"] == version:
@@ -266,7 +300,11 @@ def changed(e, t):
 
 
 def ready(e):
-    jobs = e.all()
+    from . import codex_pressure, lab_jobs, lab_workloads
+
+    level = codex_pressure.applied(e)
+    jobs = e.scheduling_jobs() + lab_jobs.pending(e)
+    training_turn = lab_workloads.training_turn(e)
     state = {x["task_id"]: x for x in jobs}
     allocated = {x["task_id"]: x["project"] for x in jobs if x["status"] == "RUNNING"}
     allocated.update(e.reserved)
@@ -283,6 +321,7 @@ def ready(e):
         pid = x["project"]
         if pid not in profiles:
             profiles[pid] = pf.stored(e, pid)[1]
+    busy = level == 2 and (bool(allocated) or codex_pressure.occupied(e))
     contenders = {}
     now = time.time()
     turns = dict(e.db.execute("SELECT project,turn FROM admissions"))
@@ -294,7 +333,9 @@ def ready(e):
         p = profiles[pid]
         if e.archived(pid) or p.lifecycle_stage in ("PAUSED", "ARCHIVED"):
             continue
-        if not eligible(e, x):
+        if x["kind"] != "TRAINING_JOB" and (training_turn or not eligible(e, x)):
+            continue
+        if codex_pressure.reason(level, p, busy):
             continue
         policy = x.get("profile", {})
         cap = min(
@@ -308,10 +349,7 @@ def ready(e):
         ):
             continue
         if any(
-            k not in state
-            or state[k]["status"]
-            != ("APPLIED" if state[k]["kind"] == "task" else "COMPLETED")
-            for k in x["depends_on"]
+            k not in state or not dependency_ready(state[k]) for k in x["depends_on"]
         ):
             continue
         rank = (

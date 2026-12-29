@@ -288,3 +288,42 @@ async def test_default_chat_delegation(e):
         await send(chat_ref="chat-000000000000")
     with pytest.raises(ToolError, match="primary role"):
         await send(category="final_review")
+
+
+@host
+@run
+async def test_project_local_request_without_target_chat(e):
+    from worker import trees
+
+    args = files(e)
+    a, b = Fake("codex"), Fake("kimi")
+    configure(e, a, b)
+    client = build(e)
+    job = {
+        **args,
+        "paths": ["src/item.py"],
+        "expected_revision": trees.head(e.cwd),
+        "category": "source_analysis",
+        "provider": "auto",
+        "request_id": "d" * 32,
+    }
+
+    async def dispatch(**changes):
+        return (await client.call_tool("project_delegate", job | changes))[1]
+
+    with pytest.raises(ToolError, match="unknown chat"):
+        await dispatch(chat_ref="chat-0123456789ab")
+    with pytest.raises(ToolError):
+        await dispatch(paths=["../other/src/item.py"])
+    first = await dispatch()
+    i = first["task_id"]
+    await e.live[i]
+    assert (
+        first["project"] == "demo"
+        and first["base_revision"] == job["expected_revision"]
+    )
+    assert not center.view(e.task(i)).get("origin_turn")
+    assert (await dispatch())["task_id"] == i
+    with pytest.raises(ToolError, match="request id conflict"):
+        await dispatch(task="Different scope")
+    assert len(a.calls) + len(b.calls) == 1

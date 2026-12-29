@@ -5,6 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .strata_profiles import GLIMMER, QWEN
+
 Mode = Literal["SAFE", "BALANCED", "AGGRESSIVE"]
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = Path.home() / ".config/kimi-worker/config.toml"
@@ -48,10 +50,32 @@ class Project(Strict):
         return p
 
 
+class GlimmerChecks(Strict):
+    """Owner attestation in private daemon settings, never a project override."""
+
+    observed_model: Literal[GLIMMER]
+    context: Literal[32768]
+    slots: Literal[1]
+    vision: Literal[False]
+    generation: Literal[True]
+    object_schema: Literal[True]
+    sequential_tools: Literal[True]
+    verified_efforts: list[Literal["low", "low_tools", "high"]] = []
+
+
 class StrataOptions(Strict):
     admission_bridge: bool = False
+    fence_node_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     enabled: bool = False
-    model: Literal["qwen4-35b-a3b-compact"] = "qwen4-35b-a3b-compact"
+    model: Literal[QWEN, GLIMMER] = QWEN
+    glimmer: GlimmerChecks | None = None
+
+    @model_validator(mode="after")
+    def checked_model(self):
+        if (self.model == GLIMMER) != (self.glimmer is not None):
+            raise ValueError("Glimmer requires separate owner validation")
+        return self
+
     request_timeout_seconds: int = Field(default=300, ge=5, le=300)
     max_turns: int = Field(default=6, ge=1, le=8)
 
@@ -59,7 +83,10 @@ class StrataOptions(Strict):
 class Settings(Strict):
     registered_cloud_providers: list[Literal["kimi", "codex"]] = []
     agent_rag: bool = True
+    mcp_embedding_policy: Literal["standard", "measure", "share"] = "standard"
+    rag_advisor_until: int = Field(default=0, ge=0)
     local_order: bool = False
+    npu_warm_seconds: int = Field(default=0, ge=0, le=10)
     local_order_codex_fallback: bool = False
     _titles_only: bool = False
     adaptive_routing: bool = True
@@ -76,11 +103,13 @@ class Settings(Strict):
 
     strata: StrataOptions = Field(default_factory=StrataOptions)
     codex_included_only_confirmed: bool = False
+    codex_request_metrics: bool = False
     local_gguf: str = ""
     _tools: list[str] | None = None
     _discard_workspace_changes: bool = False
     _proposal: bool = False
     _static_read: bool = False
+    _skill_copies: str | None = None
     default_mode: Mode = "BALANCED"
     max_parallel_tasks: int = Field(ge=1, le=8)
     max_review_iterations: int = Field(ge=1, le=3)

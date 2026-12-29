@@ -1,0 +1,20 @@
+{
+  "schema_version": 2,
+  "api_version": 1,
+  "name": "test-ranking",
+  "project": "demo",
+  "version": 1,
+  "kind": "evaluation",
+  "backend": "paired-ranking-v1",
+  "agent": "codex",
+  "category": "routine_implementation",
+  "rationale": "Compare independently judged retrieval rankings",
+  "cutoffs": [
+    1,
+    5,
+    10
+  ],
+  "permissions": [
+    "ranking.evaluate"
+  ]
+}

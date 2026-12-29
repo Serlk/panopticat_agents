@@ -1,13 +1,12 @@
-"""One bounded, tool-free Strata answer. Evidence and citations belong to the daemon."""
+"""Bounded tool-free Strata answers with at most one checked correction. Evidence and citations belong to the daemon."""
 
 import asyncio
 import json
-import re
 import shlex
 
 from pydantic import Field, StrictInt
 
-from . import file_view, strata, strata_access, supervision, trees
+from . import answer_evidence, file_view, strata, strata_access, supervision, trees
 from .policy import Strict, require
 from .runtime import Failure
 
@@ -29,7 +28,7 @@ INSTRUCTION = (
     "file references or citation markers) and one to three sources. "
     "Match the exact entity class and component, not a similarly named one. For a question about both variants provide separate evidence for each. Do not equate compatible parts with installed ones. "
     "For each source use its integer source id and a verbatim substring of its text "
-    "(4 to 220 characters) supporting the answer. Cite the specific condition or value, "
+    "(4 to 220 characters) supporting the answer. Include the exact requested technical name in each quote and keep its value and unit together. Cite the specific condition or value, "
     "not just a title or a function signature. Preserve numbers exactly as quoted. "
     'Example shape: {"answer":"...","sources":[{"source":1,"quote":"..."}]}. '
     'If not supported return {"answer":"","sources":[]}.'
@@ -42,14 +41,23 @@ def excerpts(root, exclude, game, rev, matches):
     cache = {}
     evidence = []
     first = {}
+    eligible = []
     for row in matches:
-        first.setdefault(row.get("path"), row)
-    for row in [*first.values(), *matches]:
-        if "local_digest" in row:
+        path, line = row.get("path"), row.get("line")
+        if (
+            "local_digest" in row
+            or not isinstance(path, str)
+            or not path
+            or type(line) is not int
+            or line < 1
+        ):
             continue
-        path = row.get("path")
-        if not path or len(evidence) >= 6:
-            continue
+        first.setdefault(path, row)
+        eligible.append(row)
+    for row in [*first.values(), *eligible]:
+        if len(evidence) >= 6:
+            break
+        path = row["path"]
         if path not in cache:
             if len(cache) >= 4:
                 continue
@@ -70,7 +78,10 @@ def excerpts(root, exclude, game, rev, matches):
             except (ValueError, KeyError):
                 continue
         lines = cache[path]
+        # A stale hit still consumes one of the four bounded file reads.
         line = row["line"]
+        if line > len(lines):
+            continue
         if any(
             s["path"] == path and s["line"] <= line <= s["end_line"] for s in evidence
         ):
@@ -84,8 +95,12 @@ def excerpts(root, exclude, game, rev, matches):
             end += 1
         if end == start:
             # Very long lines may contain multiple records. Only include the hit.
-            text = row["text"]
-            if text not in " ".join(lines[start].split()):
+            text = row.get("text")
+            if (
+                not isinstance(text, str)
+                or not text
+                or text not in " ".join(lines[start].split())
+            ):
                 continue
             end = start + 1
             offsets = [(0, line)]
@@ -111,7 +126,7 @@ def excerpts(root, exclude, game, rev, matches):
     return evidence
 
 
-def checked(content, evidence):
+def checked(content, evidence, *, query=""):
     from .memory import safe
 
     obj = Reply.model_validate(strata.parse(content))
@@ -127,9 +142,9 @@ def checked(content, evidence):
         require(
             len(quote) >= 4 and safe(quote) and quote in row["text"], "unverified quote"
         )
-        first = row["text"].index(quote)
-        last = first + len(quote) - 1
         offsets = row.get("_offsets", [(0, row["line"])])
+        first = answer_evidence.verified_span(row["text"], quote, offsets)
+        last = first + len(quote) - 1
         citations.append(
             {
                 "path": row["path"],
@@ -139,14 +154,7 @@ def checked(content, evidence):
             }
         )
 
-    # Never present a number invented or converted by the generator as an observed fact.
-    def numbers(value):
-        return set(re.findall(r"[-+]?\d+(?:[.,]\d+)?", value))
-
-    require(
-        numbers(answer) <= numbers(" ".join(c["quote"] for c in citations)),
-        "unverified number",
-    )
+    answer_evidence.check(query, answer, citations)
     return {
         "status": "ANSWER",
         "provider": "strata",
@@ -155,9 +163,27 @@ def checked(content, evidence):
     }
 
 
+def verified_answer(content, evidence, query):
+    from .memory_sources import focus, mentions
+
+    reply = checked(content, evidence, query=query)
+    groups = focus(query)
+    if groups and reply["status"] == "ANSWER":
+        citations = reply["citations"]
+        if len({c["quote"] for c in citations}) < 2 or not any(
+            mentions(groups, c["quote"]) for c in citations
+        ):
+            return {"status": "INSUFFICIENT"}
+    return reply
+
+
+def payload_for(query, evidence):
+    wire = [{k: v for k, v in row.items() if not k.startswith("_")} for row in evidence]
+    return {"question": query, "evidence": json.dumps(wire, ensure_ascii=False)}
+
+
 async def generate(e, pid, query, matches, pin, rev, game, *, route=None):
     from . import memory
-    from .memory_sources import focus, mentions
 
     if route is None:
         route = {}
@@ -194,57 +220,69 @@ async def generate(e, pid, query, matches, pin, rev, game, *, route=None):
     require(str(root.root) == pin[1], "different project")
     evidence = await memory.bounded_read(excerpts, root, pin[4], game, rev, matches)
     await verify()
+    evidence = answer_evidence.relevant(query, evidence)
     if not evidence:
         return {"status": "INSUFFICIENT"}
-    wire = [{k: v for k, v in row.items() if not k.startswith("_")} for row in evidence]
-    payload = {"question": query, "evidence": json.dumps(wire, ensure_ascii=False)}
+    model = e.cfg.strata.model
+    payload = payload_for(query, evidence)
     alive = True
 
     def valid():
         return (
             alive
+            and e.cfg.strata.model == model
             and current() is not None
             and e.read_project(pid, shared=False) == root
         )
 
     # A disconnected client must not free a lease underneath a generation.
     # Abort before POST, or drain a request already sent under its original timeout.
-    call = asyncio.create_task(
-        strata.consult(e, pid, payload, valid, verify_revision=before_send)
-    )
-    try:
+    for attempt in range(2):
+        call = asyncio.create_task(
+            strata.consult(e, pid, payload, valid, verify_revision=before_send)
+        )
         try:
-            result = await asyncio.shield(call)
-        except asyncio.CancelledError:
+            try:
+                result = await asyncio.shield(call)
+            except asyncio.CancelledError:
+                alive = False
+                await asyncio.gather(call, return_exceptions=True)
+                raise
+            except (ValueError, KeyError, OSError, RuntimeError):
+                result = {"status": "unavailable"}
+        finally:
             alive = False
-            await asyncio.gather(call, return_exceptions=True)
-            raise
-        except (ValueError, KeyError, OSError, RuntimeError):
-            result = {"status": "unavailable"}
-    finally:
-        alive = False
-    await verify()
-    if (
-        result.get("status") != "ok"
-        or supervision.local_policy(e, pid, shared=False)
-        or e.read_project(pid, shared=False) != root
-    ):
-        route.setdefault("strata", "OFFLINE")
-        if route["strata"] == "SKIPPED":
-            route["strata"] = "OFFLINE"
-        return {"status": "OFFLINE"}
-    route["strata"] = "REPLIED"
-    if not result.get("truncated"):
-        try:
-            reply = checked(result["answer"], evidence)
-            groups = focus(query)
-            if groups and reply["status"] == "ANSWER":
-                citations = reply["citations"]
-                if len({c["quote"] for c in citations}) < 2 or not any(
-                    mentions(groups, c["quote"]) for c in citations
-                ):
-                    return {"status": "INSUFFICIENT"}
-            return reply
-        except (ValueError, Failure, TypeError, KeyError):
-            pass
+        await verify()
+        if (
+            result.get("status") != "ok"
+            or result.get("model", model) != model
+            or e.cfg.strata.model != model
+            or supervision.local_policy(e, pid, shared=False)
+            or e.read_project(pid, shared=False) != root
+        ):
+            route.setdefault("strata", "OFFLINE")
+            if route["strata"] == "SKIPPED":
+                route["strata"] = "OFFLINE"
+            return {"status": "OFFLINE"}
+        route["strata"] = "REPLIED"
+        if result.get("truncated"):
+            break
+        else:
+            try:
+                return verified_answer(result["answer"], evidence, query)
+            except (ValueError, Failure, TypeError, KeyError):
+                if attempt or model != strata.GLIMMER:
+                    break
+                # A fresh call uses the original pinned evidence. Never echo the
+                # rejected content or interpolate a model-controlled diagnostic.
+                question = (
+                    query
+                    + "\nRecheck JSON shape, exact quote, source ID and value. If unsupported return an empty answer and no sources."
+                )
+                if len(question) > 4000:
+                    break
+                payload = payload_for(question, evidence)
+                alive = True
+    if model == strata.GLIMMER:
+        return {"status": "INSUFFICIENT"}
     return {"status": "UNVERIFIED"}

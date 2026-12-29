@@ -14,7 +14,9 @@ from pydantic import BaseModel
 from .engine import client_dir
 from .policy import load, require
 from .registry import current
-from .server import build
+from .server import build, test_peer
+from .store import WriterBusy as WriterBusy  # noqa: PLC0414 - public heartbeat error
+from .store import bounded_writer, immediate_writer, wait_writer
 
 
 def address():
@@ -29,6 +31,8 @@ async def call(method, args):
     )
     if method == "strata_advice":
         limit = 125
+    if method == "p100_brief":
+        limit = 185
     async with asyncio.timeout(limit):
         return await exchange(method, args)
 
@@ -42,6 +46,24 @@ def wire_args(value):
     if isinstance(value, (tuple, list)):
         return [wire_args(item) for item in value]
     return value
+
+
+async def connected_search(m, args, reader, method="memory_search"):
+    """One full-duplex RPC per socket. Stop only this reader on disconnect."""
+    request = asyncio.create_task(m.call_tool(method, args))
+    disconnected = asyncio.create_task(reader.read(1))
+    try:
+        done, _ = await asyncio.wait(
+            (request, disconnected), return_when=asyncio.FIRST_COMPLETED
+        )
+        if request not in done:
+            raise ConnectionError("search disconnected")
+        return await request
+    finally:
+        for pending in (request, disconnected):
+            if not pending.done():
+                pending.cancel()
+        await asyncio.gather(request, disconnected, return_exceptions=True)
 
 
 async def exchange(method, args):
@@ -64,6 +86,14 @@ async def exchange(method, args):
 
 
 async def reconcile(e):
+    # A standalone STDIO client can own an active slot without owning the
+    # daemon lock. Never stop its cgroups during service startup.
+    with e.lock("capacity"):
+        await reconcile_units(e)
+        await e.recover()
+
+
+async def reconcile_units(e):
     for row in list(e.db.execute("SELECT unit FROM units")):
         name = row[0]
         require(
@@ -81,7 +111,9 @@ async def reconcile(e):
                 stdout=-1,
                 stderr=-3,
             )
-            return (await proc.communicate())[0].strip()
+            state = (await proc.communicate())[0].strip()
+            require(proc.returncode == 0, "unit status unavailable")
+            return state
 
         if await state() not in (b"inactive", b"failed"):
             proc = await asyncio.create_subprocess_exec(
@@ -90,10 +122,10 @@ async def reconcile(e):
             await asyncio.wait_for(proc.wait(), 10)
             require(await state() in (b"inactive", b"failed"), "worker still running")
         e.db.execute("DELETE FROM units WHERE unit=?", (name,))
-    await e.recover()
 
 
 async def listen(e, addr, reload=True):
+    from . import coordination
     from .observe import record
 
     m = build(e)
@@ -114,22 +146,50 @@ async def listen(e, addr, reload=True):
                 cfg = load()
                 require(cfg.state == e.root, "restart for changed root")
                 e.cfg = cfg
+
+            def authorize_test():
+                require(not reader.at_eof(), "client disconnected")
+                if reload or method == "agent":
+                    peer_pid = struct.unpack("3i", peer)[0]
+                    require(
+                        Path(f"/proc/{peer_pid}/cwd").resolve(strict=True) == cwd,
+                        "different client working directory",
+                    )
+                if reload:
+                    fresh = load()
+                    require(fresh.state == e.root, "restart for changed root")
+                    e.cfg = fresh
+                checked = e.task(args["task_id"])
+                require(
+                    checked["project"] == project
+                    and not e.archived(project)
+                    and checked["result_revision"] == initial["result_revision"],
+                    "test scope changed",
+                )
+
             if method == "desktop_session":
                 require(not args and data["cwd"] == "/", "invalid desktop request")
                 result = e.desktop_session()
             elif method == "desktop_health":
+                # One indexed snapshot for both counts. Consultations do not
+                # have job rows. Count live clients, never stale recovery fences.
+                jobs = e.recovery_jobs()
                 result = {
                     "version": 1,
                     "generation": e.desktop_generation()
                     if hasattr(e, "desktop_generation")
                     else None,
-                    "alerts": e.db.execute(
-                        "SELECT COALESCE(MAX(event_id),0) FROM events WHERE event_type IN ('TASK_COMPLETED','REVIEW_REQUESTED','QUOTA_EXCEEDED','FALLBACK_ACTIVATED','TASK_FAILED','MERGE_CONFLICT_DETECTED','PROJECT_BLOCKED','REVIEW_INVALIDATED','CONFIRMATION_REQUIRED','POLICY_WARNING','WAITING_FOR_PROVIDER')"
+                    "alerts": e.last_desktop_alert(),
+                    "active": sum(t["status"] in ("RUNNING", "APPLYING") for t in jobs)
+                    + sum(
+                        bool(getattr(a, "consulting", None))
+                        for a in e.providers.adapters.values()
+                    )
+                    + e.db.execute("SELECT count(*) FROM lab_leases").fetchone()[0],
+                    "queued": sum(t["status"] == "QUEUED" for t in jobs)
+                    + e.db.execute(
+                        "SELECT count(*) FROM lab_runs WHERE status IN ('QUEUED','WAITING_FOR_RESOURCES')"
                     ).fetchone()[0],
-                    "active": sum(
-                        t["status"] in ("RUNNING", "APPLYING") for t in e.all()
-                    ),
-                    "queued": sum(t["status"] == "QUEUED" for t in e.all()),
                 }
             elif method == "strata_advice":
                 from . import strata
@@ -153,7 +213,12 @@ async def listen(e, addr, reload=True):
                     Path(f"/proc/{struct.unpack('3i', peer)[0]}/cwd").resolve() == cwd,
                     "different client working directory",
                 )
-                project = current(e)
+                if args.get("action") == "test":
+                    initial = e.task(args["task_id"])
+                    project = initial["project"]
+                    authorize_test()
+                else:
+                    project = current(e)
                 if args.get("action") == "providers":
                     result = provider_api.snapshot(e, project, False)
                 else:
@@ -181,9 +246,17 @@ async def listen(e, addr, reload=True):
                             provider_api.Action.model_validate(
                                 args | {"project": project}
                             ),
+                            authorize=authorize_test
+                            if args.get("action") == "test"
+                            else None,
                         )
             elif method == "observe":
-                result = record(e, cwd, args) or {}
+                pid = struct.unpack("3i", peer)[0]
+                try:
+                    verified = Path(f"/proc/{pid}/cwd").resolve(strict=True) == cwd
+                except (OSError, RuntimeError):
+                    verified = False
+                result = record(e, cwd, args, peer_pid=pid if verified else None) or {}
             elif method == "pair":
                 result = e.pair(args)
             else:
@@ -194,21 +267,75 @@ async def listen(e, addr, reload=True):
                         Path(f"/proc/{pid}/cwd").resolve() == cwd,
                         "different client working directory",
                     )
-                project = current(e)
-                e.emit(
-                    "TOOL_STARTED",
-                    project=project,
-                    source="codex",
-                    agent="codex-mcp",
-                    payload={"tool": method},
-                )
+
+                def started():
+                    e.emit(
+                        "TOOL_STARTED",
+                        project=project,
+                        source="codex",
+                        agent="codex-mcp",
+                        payload={"tool": method},
+                    )
+
+                if method == "kimi_test":
+                    initial = e.task(args["task_id"])
+                    project = initial["project"]
+                    async with bounded_writer(e):
+                        authorize_test()
+                        require(e.task(args["task_id"]) == initial, "stale task")
+                        e.count("mcp_calls")
+                        started()
+                else:
+                    project = current(e)
+                    started()
                 try:
                     from .runtime import job_context
 
                     ctx = job_context.set((e, args.get("task_id", "")))
+                    host = None
+                    if method in (
+                        "project_coordination",
+                        "project_delegate",
+                        "project_progress",
+                    ):
+                        pid = struct.unpack("3i", peer)[0]
+                        if Path(f"/proc/{pid}/cwd").resolve() == cwd:
+                            host = coordination.origin(pid)
+                    marker = coordination.peer.set(host)
+                    auth_token = test_peer.set(
+                        authorize_test if method == "kimi_test" else None
+                    )
                     try:
-                        response = await m.call_tool(method, args)
+                        if method == "p100_brief":
+                            from .p100 import client_check
+
+                            def verify_client():
+                                require(not reader.at_eof(), "client disconnected")
+                                if reload:
+                                    require(
+                                        Path(f"/proc/{pid}/cwd").resolve(strict=True)
+                                        == cwd
+                                        and load() == e.cfg,
+                                        "client or policy changed",
+                                    )
+
+                            token = client_check.set(verify_client)
+                            try:
+                                response = await connected_search(
+                                    m, args, reader, method
+                                )
+                            finally:
+                                client_check.reset(token)
+                        elif (
+                            method == "memory_search"
+                            and e.cfg.mcp_embedding_policy == "share"
+                        ):
+                            response = await connected_search(m, args, reader)
+                        else:
+                            response = await m.call_tool(method, args)
                     finally:
+                        test_peer.reset(auth_token)
+                        coordination.peer.reset(marker)
                         job_context.reset(ctx)
                     result = response[1]
                     if "result" in result and list(
@@ -216,12 +343,26 @@ async def listen(e, addr, reload=True):
                     ) == ["result"]:
                         result = result["result"]
                 finally:
-                    e.emit(
-                        "TOOL_COMPLETED",
-                        project=project,
-                        source="codex",
-                        agent="codex-mcp",
-                        payload={"tool": method},
+                    details = {
+                        "project": project,
+                        "source": "codex",
+                        "agent": "codex-mcp",
+                        "payload": {"tool": method},
+                    }
+                    if method == "kimi_test":
+                        await e.notify_test("TOOL_COMPLETED", **details)
+                    else:
+                        e.emit("TOOL_COMPLETED", **details)
+                if method == "kimi_test":
+                    # The notification may have yielded after the task lock
+                    # was released. Recheck access before sending test output.
+                    authorize_test()
+                    checked = e.task(args["task_id"])
+                    require(
+                        e.providers.data_allowed(checked, "codex", client=True)
+                        and not e.archived(checked["project"])
+                        and checked["result_revision"] == result["revision"],
+                        "test scope changed",
                     )
             reply = {"ok": True, "result": result}
         except Exception as exc:  # noqa: BLE001
@@ -262,8 +403,34 @@ async def listen(e, addr, reload=True):
     return server
 
 
+def pulse(e, clock=time.monotonic):
+    # A process-local tick cannot inherit liveness from a previous daemon.
+    # Prove a real SQLite commit at startup and within the health deadline.
+    e.assert_current()
+    now = clock()
+    last = e.daemon_beat[2] if e.daemon_beat else None
+    if last is None or not 0 <= now - last < 12:
+        pid = os.getpid()
+        with immediate_writer(e):
+            e.db.execute("DELETE FROM heartbeat WHERE pid<>?", (pid,))
+            e.db.execute(
+                "INSERT INTO heartbeat VALUES(?,?) ON CONFLICT(pid) DO UPDATE SET at=excluded.at",
+                (pid, time.time()),
+            )
+        last = clock()
+    else:
+        e.db.execute("SELECT 1 FROM heartbeat LIMIT 1").fetchone()
+    e.daemon_beat = time.time(), clock(), last
+
+
+async def bounded_pulse(e):
+    await wait_writer(e, lambda: pulse(e), clock=time.monotonic)
+
+
 async def heartbeat(e):
-    while True:
-        e.db.execute("DELETE FROM heartbeat")
-        e.db.execute("INSERT INTO heartbeat VALUES(?,?)", (os.getpid(), time.time()))
-        await asyncio.sleep(4)
+    try:
+        while True:
+            await bounded_pulse(e)
+            await asyncio.sleep(4)
+    finally:
+        e.daemon_beat = None

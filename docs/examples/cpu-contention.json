@@ -1,0 +1,225 @@
+{
+  "protocol": 1,
+  "timer_ms": 15,
+  "release_scheduled_ms": 120,
+  "writer": "BEGIN IMMEDIATE / second SQLite WAL connection",
+  "before": {
+    "slot": {
+      "outcome": "sqlite_busy",
+      "unit_stops": 0,
+      "return_ms": 3001.46,
+      "timer_ms": 3001.62,
+      "at_return": "ACTIVE",
+      "after_reconcile": "HELD",
+      "remaining_units": 0,
+      "test_events": 0,
+      "tested": false
+    },
+    "cancel": {
+      "outcome": "sqlite_busy",
+      "unit_stops": 0,
+      "return_ms": 3000.91,
+      "timer_ms": 3001.11,
+      "at_return": "ACTIVE",
+      "after_reconcile": "HELD",
+      "remaining_units": 0,
+      "test_events": 0,
+      "tested": false
+    },
+    "unit": {
+      "outcome": "sqlite_busy",
+      "unit_stops": 1,
+      "return_ms": 6002.56,
+      "timer_ms": 6002.85,
+      "at_return": "ACTIVE",
+      "after_reconcile": "HELD",
+      "remaining_units": 1,
+      "test_events": 0,
+      "tested": false
+    },
+    "result": {
+      "outcome": "sqlite_busy",
+      "unit_stops": 1,
+      "return_ms": 6002.99,
+      "timer_ms": 6003.29,
+      "at_return": "ACTIVE",
+      "after_reconcile": "HELD",
+      "remaining_units": 0,
+      "test_events": 0,
+      "tested": false
+    },
+    "retirement": {
+      "outcome": "sqlite_busy",
+      "unit_stops": 1,
+      "return_ms": 3001.22,
+      "timer_ms": 3001.36,
+      "at_return": "ACTIVE",
+      "after_reconcile": "HELD",
+      "remaining_units": 0,
+      "test_events": 1,
+      "tested": true
+    }
+  },
+  "samples_after": 3,
+  "after": {
+    "slot": {
+      "outcome": "returned",
+      "unit_stops": 0,
+      "at_return": "VERIFYING",
+      "after_reconcile": "FREE",
+      "remaining_units": 0,
+      "test_events": 0,
+      "tested": false,
+      "timer_ms": {
+        "min": 15.25,
+        "median": 15.26,
+        "max": 15.28
+      },
+      "return_ms": {
+        "min": 0.11,
+        "median": 0.12,
+        "max": 0.12
+      }
+    },
+    "cancel": {
+      "outcome": "cancelled",
+      "unit_stops": 0,
+      "at_return": "VERIFYING",
+      "after_reconcile": "FREE",
+      "remaining_units": 0,
+      "test_events": 0,
+      "tested": false,
+      "timer_ms": {
+        "min": 15.22,
+        "median": 15.24,
+        "max": 15.3
+      },
+      "return_ms": {
+        "min": 0.12,
+        "median": 0.12,
+        "max": 0.17
+      }
+    },
+    "unit": {
+      "outcome": "checked",
+      "unit_stops": 1,
+      "at_return": "FREE",
+      "after_reconcile": "FREE",
+      "remaining_units": 0,
+      "test_events": 1,
+      "tested": true,
+      "timer_ms": {
+        "min": 15.15,
+        "median": 15.19,
+        "max": 15.2
+      },
+      "return_ms": {
+        "min": 181.19,
+        "median": 181.27,
+        "max": 190.25
+      }
+    },
+    "result": {
+      "outcome": "checked",
+      "unit_stops": 1,
+      "at_return": "FREE",
+      "after_reconcile": "FREE",
+      "remaining_units": 0,
+      "test_events": 1,
+      "tested": true,
+      "timer_ms": {
+        "min": 15.11,
+        "median": 15.13,
+        "max": 15.17
+      },
+      "return_ms": {
+        "min": 178.74,
+        "median": 178.89,
+        "max": 184.3
+      }
+    },
+    "retirement": {
+      "outcome": "checked",
+      "unit_stops": 1,
+      "at_return": "VERIFYING",
+      "after_reconcile": "FREE",
+      "remaining_units": 0,
+      "test_events": 1,
+      "tested": true,
+      "timer_ms": {
+        "min": 15.23,
+        "median": 15.31,
+        "max": 15.37
+      },
+      "return_ms": {
+        "min": 0.1,
+        "median": 0.14,
+        "max": 0.17
+      }
+    },
+    "rpc": {
+      "outcome": "checked",
+      "unit_stops": 1,
+      "at_return": "VERIFYING",
+      "after_reconcile": "FREE",
+      "remaining_units": 0,
+      "test_events": 1,
+      "tested": true,
+      "timer_ms": {
+        "min": 15.36,
+        "median": 15.37,
+        "max": 15.38
+      },
+      "return_ms": {
+        "min": 177.88,
+        "median": 179.92,
+        "max": 181.5
+      }
+    },
+    "web": {
+      "outcome": "checked",
+      "unit_stops": 1,
+      "at_return": "VERIFYING",
+      "after_reconcile": "FREE",
+      "remaining_units": 0,
+      "test_events": 1,
+      "tested": true,
+      "timer_ms": {
+        "min": 15.19,
+        "median": 15.23,
+        "max": 15.25
+      },
+      "return_ms": {
+        "min": 177.07,
+        "median": 177.38,
+        "max": 178.52
+      }
+    }
+  },
+  "training_epoch": {
+    "before": {
+      "outcome": "SQLITE_BUSY",
+      "calls": 1,
+      "timer_ms": 9006.94,
+      "status": "RUNNING",
+      "epoch": 0,
+      "lease": 1
+    },
+    "after": {
+      "outcome": "returned",
+      "calls": 1,
+      "timer_ms": 16.52,
+      "status": "COMPLETED",
+      "epoch": 1,
+      "lease": 0
+    },
+    "recheck": {
+      "outcome": "returned",
+      "calls": 1,
+      "timer_ms": 16.92,
+      "status": "COMPLETED",
+      "epoch": 1,
+      "lease": 0
+    }
+  }
+}

@@ -1,9 +1,12 @@
 """Standalone syntax reader. Runs without a repository mount or network."""
 
 import ast
+import base64
+import copy
 import json
 import re
 import sys
+import time
 from functools import lru_cache
 
 LANG = {
@@ -137,6 +140,125 @@ def parse(ext, text):
         return []
 
 
+def _declarations(raw):
+    """Compare direct declarations only. Never import project modules or evaluate defaults."""
+    tree = ast.parse(base64.b64decode(raw, validate=True))
+    definitions = {}
+    public = {}
+    imports = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imports.update((0, None, alias.name) for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            imports.update(
+                (node.level, node.module or "", alias.name) for alias in node.names
+            )
+
+    def visit(body, scope=(), exposed=True):
+        for node in body:
+            if not isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            ):
+                continue
+            key = (*scope, node.name)
+            if key in definitions:
+                # A repeated name can indicate overloads, property setters or redefinitions.
+                raise ValueError("ambiguous declaration")
+            visible = exposed and (
+                not node.name.startswith("_")
+                or (scope and node.name in {"__init__", "__new__", "__call__"})
+            )
+            header = copy.copy(node)
+            header.body = []
+            signature = ast.dump(header)
+            if visible:
+                public[key] = signature
+            body = node.body
+            if isinstance(node, ast.ClassDef):
+                visit(body, key, visible)
+                # A method-only edit counts once. Keep class attributes and other statements.
+                body = [
+                    n
+                    for n in body
+                    if not isinstance(
+                        n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+                    )
+                ]
+            # Reuse the header. Walking the declaration twice dominates large batches.
+            definitions[key] = (signature, tuple(map(ast.dump, body)))
+
+    visit(tree.body)
+    return definitions, public, imports
+
+
+def python_changes(before, after):
+    """Only integer counts leave the reader. A failed parse is not an empty module."""
+    try:
+        old, exported, prior = _declarations(before)
+        new, current, imports = _declarations(after)
+        return {
+            "added": len(new.keys() - old.keys()),
+            "removed": len(old.keys() - new.keys()),
+            "modified": sum(old[k] != new[k] for k in old.keys() & new.keys()),
+            "public_removed": len(exported.keys() - current.keys()),
+            "public_changed": sum(
+                exported[k] != current[k] for k in exported.keys() & current.keys()
+            ),
+            "imports_added": len(imports - prior),
+            "imports_removed": len(prior - imports),
+        }
+    except (
+        ValueError,
+        TypeError,
+        SyntaxError,
+        RecursionError,
+        OverflowError,
+        UnicodeError,
+        LookupError,
+    ):
+        return None
+
+
+def review_batch(pairs):
+    # Leave headroom for the last file and serialization under the hard process limit.
+    end = time.monotonic() + 0.6
+    rows = [None] * len(pairs)
+    for index, pair in enumerate(pairs):
+        if time.monotonic() >= end:
+            break
+        rows[index] = python_changes(*pair)
+    return rows
+
+
 if __name__ == "__main__":
     sys.path.insert(0, "/grammars")
-    print(json.dumps([parse(*row) for row in json.load(sys.stdin)]))
+    inputs = json.load(sys.stdin)
+    if sys.argv[1:] == ["--python-review"]:
+        if isinstance(inputs, dict):
+            deadline = time.monotonic() + 0.68
+            rows = review_batch(inputs["pairs"])
+            calls = None
+            if time.monotonic() < deadline and any(
+                r and r["public_changed"] for r in rows
+            ):
+                sys.path.insert(0, "/review")
+                try:
+                    import python_calls
+
+                    calls = python_calls.assess(inputs["pairs"], rows, inputs, deadline)
+                except (
+                    ImportError,
+                    ValueError,
+                    TypeError,
+                    SyntaxError,
+                    RecursionError,
+                    OverflowError,
+                    UnicodeError,
+                    LookupError,
+                ):
+                    pass
+            print(json.dumps({"files": rows, "calls": calls}))
+        else:
+            print(json.dumps(review_batch(inputs)))
+    else:
+        print(json.dumps([parse(*row) for row in inputs]))

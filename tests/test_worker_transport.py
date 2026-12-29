@@ -97,16 +97,34 @@ async def test_transport_reconnect_is_not_terminal(e):
         + b'{"type":"item.completed","item":{"type":"error","message":"Falling back from WebSockets to HTTPS transport. private"}}\n'
         + b'{"type":"turn.completed"}\n'
     )
-    daemon = Mock(daemon=True, db=e.db)
-    daemon.get.return_value = {"owner": "codex", "status": "RUNNING"}
-    token = runtime.job_context.set((daemon, "0" * 32))
+    e.daemon = True
+    task_id = "0" * 32
+    task = {
+        "task_id": task_id,
+        "project": "demo",
+        "owner": "codex",
+        "status": "RUNNING",
+    }
+    token = runtime.job_context.set((e, task_id))
     try:
         args = runtime.base(e.cfg, True) + ["--remount-ro", "/", "/usr/bin/cat"]
-        code, out, _ = await runtime.run(e.cfg, args, data, 4096, 10, codex_events=True)
+        with patch.object(e, "get", return_value=task):
+            code, out, _ = await runtime.run(
+                e.cfg, args, data, 4096, 10, codex_events=True
+            )
         assert code == 0 and out == data
-        assert [c.kwargs["payload"]["action"] for c in daemon.emit.call_args_list] == [
-            "connection.timeout"
-        ] * 5 + ["connection.https", "turn.completed"]
+        actions = e.db.execute(
+            """SELECT json_extract(sanitized_payload, '$.action') FROM events
+            WHERE task_id=? AND event_type='TASK_PROGRESS' ORDER BY event_id""",
+            (task_id,),
+        )
+        assert [row[0] for row in actions] == ["connection.timeout"] * 5 + [
+            "connection.https",
+            "turn.completed",
+        ]
+        assert not e.db.execute(
+            "SELECT 1 FROM units WHERE task=?", (task_id,)
+        ).fetchone()
     finally:
         runtime.job_context.reset(token)
 
@@ -180,3 +198,70 @@ async def test_review_without_observed_workspace_access_is_incomplete(e):
     assert e.get(i)["status"] == "FAILED"
     assert e.get(source["task_id"])["status"] == "REVIEW_PENDING"
     assert not e.cfg._discard_workspace_changes
+
+
+@host
+@run
+async def test_abort_keeps_only_complete_codex_records(e):
+    import asyncio
+
+    # A disposable offline process, no provider binary, token or cloud access.
+    frame = '{"type":"turn.completed","usage":{"input_tokens":11,"output_tokens":4}}'
+    args = runtime.base(e.cfg, True) + [
+        "--remount-ro",
+        "/",
+        "/usr/bin/python3",
+        "-I",
+        "-c",
+        "import sys,time; print(" + repr(frame) + ",flush=True); "
+        "print(" + repr(frame) + ",end='',flush=True); time.sleep(20)",
+    ]
+    seen = []
+    with (
+        patch.object(adapters, "codex_carrier", return_value=args),
+        pytest.raises(TimeoutError),
+    ):
+        async with asyncio.timeout(3):
+            await runtime.invoke(
+                e.cfg,
+                e.root,
+                "fixture",
+                None,
+                None,
+                provider="codex",
+                on_usage=seen.append,
+            )
+    assert seen == [{"input_tokens": 11, "output_tokens": 4, "partial": True}]
+    e.cfg.max_output_size = 4096
+    args[-1] = "print(" + repr(frame) + ");print('x'*8000)"
+    seen.clear()
+    with (
+        patch.object(adapters, "codex_carrier", return_value=args),
+        pytest.raises(runtime.Failure, match="output_limit"),
+    ):
+        await runtime.invoke(
+            e.cfg,
+            e.root,
+            "fixture",
+            None,
+            None,
+            provider="codex",
+            on_usage=seen.append,
+        )
+    assert seen == [{"input_tokens": 11, "output_tokens": 4, "partial": True}]
+
+
+@run
+async def test_counter_failure_cannot_mask_provider_error(e):
+    data = b'{"type":"turn.completed","usage":{"input_tokens":11,"output_tokens":4}}\n'
+    sink = Mock(side_effect=RuntimeError("untrusted detail"))
+    with (
+        patch.object(adapters, "codex_carrier", return_value=[]),
+        patch.object(runtime, "run", return_value=(1, data, b"quota exceeded")),
+        pytest.raises(runtime.Failure) as failure,
+    ):
+        await runtime.invoke(
+            e.cfg, e.root, "fixture", None, None, provider="codex", on_usage=sink
+        )
+    assert failure.value.reason == "quota"
+    assert failure.value.__notes__ == ["Counter persistence failed"]

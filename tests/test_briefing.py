@@ -102,6 +102,7 @@ async def test_worker_scope_and_optional_npu(e):
     for agent in (c, k):
         t = await submit(e, provider=agent.id, **add)
         assert t["status"] == "COMPLETED" and t["attempts"][0]["rag"]["selected"]
+        assert t["attempts"][0]["rag_assigned"] is True
         p = agent.calls[-1][0]
         assert "Untrusted navigation" in p and "test_app.py" not in p
     with (
@@ -115,7 +116,8 @@ async def test_worker_scope_and_optional_npu(e):
     e.cfg.agent_rag = False
     t = await submit(e, provider="codex", **add)
     assert (
-        t["attempts"][0]["rag"]["mode"] == "DISABLED"
+        t["attempts"][0]["rag_assigned"] is False
+        and t["attempts"][0]["rag"]["mode"] == "DISABLED"
         and "Untrusted navigation" not in c.calls[-1][0]
     )
 
@@ -165,6 +167,9 @@ def test_relevance_and_efficiency():
 @run
 async def test_local_strata_and_reviewer_exclusion(e):
     class Local(Fake):
+        def models(self, cfg):
+            return [cfg.strata.model]
+
         async def invoke(self, *args, guard):
             guard()
             return await super().invoke(*args)
@@ -182,6 +187,7 @@ async def test_local_strata_and_reviewer_exclusion(e):
         paths=["app.py"],
     )
     assert t["read_index"] and t["status"] == "COMPLETED"
+    assert t["model"] == e.cfg.strata.model
     fields = json.loads(local.calls[0][0])
     assert fields["untrusted_navigation"][0]["path"] == "app.py"
     assert "test_app.py" not in local.calls[0][0]
@@ -235,7 +241,9 @@ async def test_history_binding(e):
 
 
 def test_metrics_measured_groups_only(e):
-    from worker import usage
+    from worker import supervision, usage
+
+    from .test_lab_metrics import sample_environment
 
     jobs = []
     for i, cost in enumerate((100, 110, 150, 90, 120, 190)):
@@ -251,6 +259,8 @@ def test_metrics_measured_groups_only(e):
                     {
                         "provider": "codex",
                         "model": "test",
+                        "environment_schema": 1,
+                        "execution_env": sample_environment(),
                         "end": 2,
                         "failed": False,
                         "transport_usage": {
@@ -267,12 +277,49 @@ def test_metrics_measured_groups_only(e):
                 ],
             }
         )
+    assert not usage.rag_report(e, jobs)[0]["matched"]
+    for row in jobs:
+        row["root"] = str(e.cwd)
+        row["base_revision"] = "a" * 40
+        row["attempts"][0]["assigned_base"] = row["base_revision"]
+        row["operator_rating"] = {"stamp": supervision.stamp(row), "value": 1}
     assert usage.rag_report(e, jobs[:-1])[0]["matched"] == 0
     briefing.record(e, "demo", "mcp", "NPU", 0, [{"path": "private.py"}], candidates=12)
     r = usage.rag_report(e, jobs)[0]
     assert r["matched"] == 3 and r["actual"] == 400 and r["baseline"] == 330
     assert r["npu"] == r["mcp"] == 1 and r["calls"] == 6
     assert "private.py" not in str(e.events())
+    jobs[-1]["base_revision"] = "b" * 40
+    assert not usage.rag_report(e, jobs)[0]["matched"]
+    jobs[-1]["base_revision"] = "a" * 40
+    rating = jobs[-1].pop("operator_rating")
+    from unittest.mock import patch
+
+    with patch.object(supervision, "outcome", return_value=1):
+        assert not usage.rag_report(e, jobs)[0]["matched"]
+    jobs[-1]["operator_rating"] = rating
+    last = jobs[-1]["attempts"][0]
+    for base in (None, "b" * 40):
+        last["assigned_base"] = base
+        assert not usage.rag_report(e, jobs)[0]["matched"]
+    last["assigned_base"] = "a" * 40
+    last["profile_version"] = 2
+    assert not usage.rag_report(e, jobs)[0]["matched"]
+    last.pop("profile_version")
+    env = last.pop("execution_env")
+    assert not usage.rag_report(e, jobs)[0]["matched"]
+    last["execution_env"] = env | {"signature": "a" * 64}
+    assert not usage.rag_report(e, jobs)[0]["matched"]
+    last["execution_env"] = env
+    counts = last["transport_usage"]
+    counts.update(requests=2, measured_requests=2, complete_requests=0)
+    partial = usage.rag_report(e, jobs)[0]
+    assert partial["measured"] == 5 and not partial["matched"]
+    assert partial["partial"] == 1 and partial["input"] + partial["output"] == 760
+    single = usage.rag_report(e, jobs[-1:])[0]
+    assert single["measured"] == 0 and single["input"] + single["output"] == 190
+    counts["complete_requests"] = 2
+    assert usage.rag_report(e, jobs)[0]["matched"] == 3
     jobs[-1]["attempts"][0]["provider"] = "kimi"
     assert not usage.rag_report(e, jobs)[0]["matched"]
 

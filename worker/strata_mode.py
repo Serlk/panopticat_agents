@@ -1,19 +1,21 @@
 """Private node control. The SSH wrapper never constitutes an admission fence."""
 
 import asyncio
-import json
 import os
 import signal
 import stat
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Literal
 
 from pydantic import Field
 
-from . import strata
+from . import strata, strata_lease
 from .policy import Strict, require
 from .runtime import Failure
+from .store import immediate_writer
+from .strata_profiles import DEPLOYMENTS, FILES
 
 CONTROLLER = Path.home() / ".local/bin/strata-mode"
 ACTIONS = ("ai", "gaming", "standby", "auto")
@@ -32,6 +34,14 @@ SAFE_ERRORS = {
 class Change(Strict):
     mode: Literal["ai", "gaming", "standby", "auto"]
     operation_id: str = Field(pattern="^[0-9a-f]{32}$")
+
+
+class StorageUnavailable(Exception):
+    """No mode transition was committed. Do not retry the transport."""
+
+
+class Superseded(Exception):
+    """A different operation or an operator already owns this state."""
 
 
 class Refused(Exception):
@@ -82,9 +92,9 @@ def projected(data):
         ("service", ("active", "inactive", "activating", "deactivating", "failed")),
         (
             "profile",
-            ("compact-32.json", "compact-64.json", "auto-32.json", "auto-64.json"),
+            (*FILES, "compact-64.json", "auto-64.json"),
         ),
-        ("model", (strata.MODEL,)),
+        ("model", tuple(DEPLOYMENTS)),
     ):
         result[key] = data.get(key) if data.get(key) in allowed else "UNKNOWN"
     context = data.get("context")
@@ -154,7 +164,10 @@ class Admission:
     schedulers and the node's inference ingress must acknowledge the same id.
     """
 
-    def __init__(self, enabled):
+    def __init__(self, enabled, peer=None):
+        self.peer = peer
+        self.ticket = None
+        self.target = None
         self.enabled = enabled
         self.path = Path("/run/user") / str(os.getuid()) / "strata-admission.sock"
 
@@ -175,46 +188,36 @@ class Admission:
     async def exchange(self, verb, op):
         if not self.available():
             raise Refused("no_shared_barrier" if verb == "hold" else "barrier_unknown")
+        from .strata_bridge import rpc
+        from .strata_fence import NotAcquired
+
+        if not self.peer:
+            raise Refused("barrier_unknown")
+        offering = verb == "hold"
         try:
-            async with asyncio.timeout(8):
-                r, w = await asyncio.open_unix_connection(self.path, limit=1024)
-                try:
-                    w.write(
-                        json.dumps(
-                            {"v": 1, "action": verb, "operation_id": op}
-                        ).encode()
-                        + b"\n"
-                    )
-                    await w.drain()
-                    reply = strata.parse(await r.readline())
-                finally:
-                    w.close()
-                if (
-                    not isinstance(reply, dict)
-                    or reply.get("operation_id") != op
-                    or reply.get("action") != verb
-                    or type(reply.get("v")) is not int
-                    or reply.get("v") != 1
-                ):
-                    raise Refused("barrier_unknown")
-                if verb == "release":
-                    if reply.get("released") is not True:
-                        raise Refused("release_unknown")
-                elif not all(
-                    reply.get(k) is True
-                    for k in ("node", "laptop", "ingress", "latched")
-                ):
-                    raise Refused("barrier_unknown")
-        except (ValueError, OSError, TimeoutError, Failure):
-            raise Refused("barrier_unknown") from None
+            if offering:
+                self.ticket = await rpc(
+                    self.path, "coordinator", self.peer, op, self.target, "offer", None
+                )
+            offering = False
+            await rpc(
+                self.path, "coordinator", self.peer, op, self.target, verb, self.ticket
+            )
+        except NotAcquired:
+            raise Refused("busy") from None
+        except (ValueError, OSError, TimeoutError, Failure, OverflowError):
+            raise Refused("busy" if offering else "barrier_unknown") from None
 
 
 class Node:
     def __init__(self, e, a):
         self.e = e
         self.adapter = a
-        self.gate = Admission(e.cfg.strata.admission_bridge)
-        self.e.providers.save("strata-controller", installed=True)
+        self.gate = Admission(e.cfg.strata.admission_bridge, e.cfg.strata.fence_node_id)
+        if not e.providers.read("strata-controller"):
+            self.e.providers.save("strata-controller", installed=True)
+        self._owner = None
+        self._receipt = None
         self.status = {}
         self.last = 0
         self.error = ""
@@ -227,13 +230,10 @@ class Node:
         self.last_request = -10
         self.checked = -10
         self.delay = 2
-        e.db.execute(
-            "CREATE TABLE IF NOT EXISTS strata_operations(id TEXT PRIMARY KEY,mode TEXT,state TEXT,reason TEXT,updated REAL)"
-        )
         a.node = self
 
     def reason(self, *, existing=False):
-        if self.blocked and not existing:
+        if not existing and (self.blocked or strata_lease.held(self.e)):
             return "MODE_DRAIN"
         if self.error or not self.last or not 0 <= time.time() - self.last < 36:
             return "MODE_UNKNOWN"
@@ -244,11 +244,7 @@ class Node:
             return "GAMING"
         if x["mode"] in ("transition", "busy", "offline", "unready"):
             return x["mode"].upper()
-        if (
-            x["model"] != strata.MODEL
-            or x.get("context") != 32768
-            or x["profile"] != ("auto-32.json" if x["auto"] else "compact-32.json")
-        ):
+        if not DEPLOYMENTS[self.e.cfg.strata.model].accepts(x):
             return "PROFILE_UNSUPPORTED"
         if x["service"] != "active":
             return "UNREADY"
@@ -271,18 +267,25 @@ class Node:
     def projection(self):
         return {
             "host": "Strata GPU",
+            "expected_model": self.e.cfg.strata.model,
+            "expected_profile": DEPLOYMENTS[self.e.cfg.strata.model].filename(
+                self.status.get("auto")
+            ),
             "status": self.status,
             "last": self.last,
             "reason": self.error or self.reason(),
             "operation": self.op or None,
             "interlock": self.gate.available(),
+            "receipt_pending": self._receipt is not None,
         }
 
     async def poll(self, force=False):
+        self.recover()
         async with self.guard:
             if not force and time.monotonic() - self.checked < 10:
                 return
             prior = self.reason(existing=True)
+            previous = self.status.get("model"), self.status.get("profile")
             try:
                 self.status = await command("status")
                 self.last = time.time()
@@ -290,33 +293,92 @@ class Node:
             except Refused as exc:
                 self.error = str(exc)
             self.checked = time.monotonic()
-            if prior != self.reason(existing=True):
+            if prior != self.reason(existing=True) or previous != (
+                self.status.get("model"),
+                self.status.get("profile"),
+            ):
                 self.adapter.checked = 0
-                self.adapter.health = "UNKNOWN"
+                # A controller mode change does not restore API credentials.
+                if self.adapter.health != "AUTH_REQUIRED":
+                    self.adapter.health = "UNKNOWN"
                 self.adapter.metrics = {}
-            if self.op.get("state") in LIVE and not self.running:
-                self.record("UNCERTAIN", "interrupted")
-                self.blocked = True
 
-    def record(self, state, reason=""):
-        self.op.update(state=state, reason=reason, updated=time.time())
-        with self.e.transaction():
-            self.e.providers.save("strata-operation", **self.op)
-            self.e.db.execute(
-                "INSERT OR REPLACE INTO strata_operations VALUES (?,?,?,?,?)",
-                (
-                    self.op["operation_id"],
-                    self.op["mode"],
-                    state,
-                    reason,
-                    self.op["updated"],
-                ),
-            )
-            self.e.emit(
-                "STRATA_MODE",
-                source="control",
-                payload={k: v for k, v in self.op.items() if k != "updated"},
-            )
+    def _publish(self, snapshot):
+        self.op = snapshot
+        self.blocked = snapshot.get("state") in LIVE | {"UNCERTAIN"}
+
+    def record(self, state, reason="", *, request=None):
+        """Publish only a committed receipt, never an attempted state change."""
+        data = request.model_dump() if request else self.op
+        candidate = data | {"state": state, "reason": reason, "updated": time.time()}
+        with strata_lease.defer_write(self.e):
+            with immediate_writer(self.e):
+                self.e.assert_current()
+                prior = self.e.providers.read("strata-operation")
+                if request:
+                    require(
+                        prior.get("state") not in LIVE | {"UNCERTAIN"}
+                        and not strata_lease.blocked(self.e)
+                        and not strata_lease.held(self.e)
+                        and not self.e.db.execute(
+                            "SELECT 1 FROM strata_operations WHERE id=?",
+                            (request.operation_id,),
+                        ).fetchone(),
+                        "busy",
+                    )
+                elif prior != self.op:
+                    raise Superseded()
+                self.e.providers.save("strata-operation", **candidate)
+                self.e.db.execute(
+                    "INSERT OR REPLACE INTO strata_operations VALUES (?,?,?,?,?)",
+                    (
+                        candidate["operation_id"],
+                        candidate["mode"],
+                        state,
+                        reason,
+                        candidate["updated"],
+                    ),
+                )
+                self.e.emit(
+                    "STRATA_MODE",
+                    source="control",
+                    payload={k: v for k, v in candidate.items() if k != "updated"},
+                )
+            self._publish(candidate)
+            return
+        raise StorageUnavailable()
+
+    def _disown(self):
+        self._receipt = None
+        if self._owner is not None:
+            self._owner.close()
+            self._owner = None
+
+    def recover(self):
+        """Retry only local persistence. A lost owner's proof cannot be reconstructed."""
+        if self.running or self.op.get("state") not in LIVE:
+            return
+        if self._owner is None:
+            with ExitStack() as stack:
+                try:
+                    stack.enter_context(self.e.lock("strata-mode"))
+                except ValueError:
+                    return
+                self._owner = stack.pop_all()
+            self._receipt = ("UNCERTAIN", "interrupted")
+        try:
+            self.record(*self._receipt)
+        except StorageUnavailable:
+            return
+        except Superseded:
+            self._publish(self.e.providers.read("strata-operation"))
+        self._disown()
+        self.e.event.set()
+
+    def _finish(self, state, reason):
+        self.running = None
+        self._receipt = (state, reason)
+        self.recover()
 
     def submit(self, request):
         op = request.operation_id
@@ -332,22 +394,28 @@ class Node:
                 "reason": prior["reason"],
                 "updated": prior["updated"],
             }
-        require(
-            not self.running
-            and not self.blocked
-            and time.monotonic() - self.last_request >= 5,
-            "busy",
-        )
-        self.last_request = time.monotonic()
-        self.op = request.model_dump()
-        self.blocked = True
-        self.record("BARRIER")
+        with self.e.lock(strata_lease.LOCK), ExitStack() as stack:
+            require(
+                not self.running
+                and not self.blocked
+                and time.monotonic() - self.last_request >= 5,
+                "busy",
+            )
+            stack.enter_context(self.e.lock("strata-mode"))
+            self.record("BARRIER", request=request)
+            self._owner = stack.pop_all()
+            self.last_request = time.monotonic()
         self.running = asyncio.create_task(self.transition())
         return dict(self.op)
 
     def has_owner(self):
-        return self.adapter.lock.locked() or any(
-            j["owner"] == "strata" and j["status"] == "RUNNING" for j in self.e.all()
+        return (
+            strata_lease.blocked(self.e)
+            or self.adapter.lock.locked()
+            or any(
+                j["owner"] == "strata" and j["status"] == "RUNNING"
+                for j in self.e.all()
+            )
         )
 
     async def verify(self, target):
@@ -401,13 +469,14 @@ class Node:
         op = self.op["operation_id"]
         target = self.op["mode"]
         held = uncertain = False
-        state = "COMPLETED"
+        state = "REFUSED"
         reason = ""
         try:
             if self.error or not self.last or not 0 <= time.time() - self.last < 36:
                 raise Refused("offline")
             if self.status.get("game"):
                 raise Refused("game_active")
+            self.gate.target = target
             await self.gate.exchange("hold", op)
             held = True
             self.record("DRAIN")
@@ -437,18 +506,16 @@ class Node:
             self.adapter.checked = 0
             self.adapter.health = "UNKNOWN"
             self.adapter.metrics = {}
-            try:
-                await command(target)
-            except Refused as exc:
-                if str(exc) in ("busy", "game_active", "low_free_vram"):
-                    raise
-                uncertain = True
-                self.record("RECONCILE", str(exc))
-            else:
-                self.record("VERIFY")
+            uncertain = True
+            await self.gate.exchange("switch", op)
+            self.record("VERIFY")
             async with asyncio.timeout(100):
                 await self.verify(target)
             uncertain = False
+            state = "COMPLETED"
+        except StorageUnavailable:
+            # SWITCH is persisted before its RPC. Once sent, retain the fence.
+            reason = "storage_busy"
         except (Refused, TimeoutError) as exc:
             reason = (
                 str(exc)
@@ -471,19 +538,29 @@ class Node:
             uncertain = True
             reason = "verification_failed"
         finally:
-            if held and not uncertain:
-                try:
-                    await self.gate.exchange("release", op)
-                except Refused:
-                    uncertain = True
-                    reason = "release_unknown"
-            self.blocked = uncertain
-            self.record("UNCERTAIN" if uncertain else state, reason)
-            self.running = None
-            self.e.event.set()
+            try:
+                if held and not uncertain:
+                    try:
+                        await self.gate.exchange("release", op)
+                    except asyncio.CancelledError:
+                        uncertain, reason = True, "release_unknown"
+                        raise
+                    except Exception:  # noqa: BLE001 - ambiguous release
+                        uncertain, reason = True, "release_unknown"
+            finally:
+                self._finish("UNCERTAIN" if uncertain else state, reason)
 
     async def close(self):
-        if self.running:
-            task = self.running
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        try:
+            if self.running:
+                task = self.running
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                if self.running is task and self.op.get("state") == "BARRIER":
+                    # Cancelled before the coroutine ever entered transition.
+                    self._finish("REFUSED", "interrupted")
+            else:
+                self.recover()
+        finally:
+            # If storage is still unavailable, LIVE remains latched on disk.
+            self._disown()

@@ -1,8 +1,10 @@
 """Shell-free access to a pinned text snapshot. No host paths in requests."""
 
+import copy
 import hashlib
+from contextlib import contextmanager
 
-from . import trees
+from . import context, trees
 from .policy import require
 
 PAGE = 8192
@@ -52,17 +54,36 @@ class Reader:
             except UnicodeDecodeError:
                 raise ValueError("unsupported static file") from None
         self.skills = skills
-        self.required = set(t["profile"]["required_skills"])
+        self.required = context.required_reads(t["profile"], t.get("owner"))
         require(self.required <= skills.keys(), "missing skill")
         self.pages = {k: set() for k in files}
         self.record = t["attempts"][-1]["inspection"]
         self.revision = t["base_revision"]
         self.calls = 0
 
-    def read(self, obj):
+    def pending(self, obj):
+        # Charge before waiting for a writer. Only enter the returned context
+        # after authorization, and keep it open through the database commit.
         validate_request(obj)
         self.calls += 1
         require(self.calls <= 256 + len(self.skills) + 32, "read budget exceeded")
+        return self._pending(obj.copy())
+
+    @contextmanager
+    def _pending(self, obj):
+        # The bridge can refuse an operation and keep serving the same client.
+        # Roll back unpublished coverage, but still charge the read budget.
+        pages = copy.deepcopy(self.pages)
+        record = copy.deepcopy(self.record)
+        try:
+            yield self._read(obj)
+        except BaseException:
+            self.pages = pages
+            self.record.clear()
+            self.record.update(record)
+            raise
+
+    def _read(self, obj):
         if obj["tool"] == "read_skill":
             name = obj["name"]
             require(name in self.skills, "unknown skill")

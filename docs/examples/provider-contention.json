@@ -1,0 +1,168 @@
+{
+  "schema": 1,
+  "workload": "synthetic WAL; Fake adapters only",
+  "timer_ms": 15,
+  "release_ms": 120,
+  "before": {
+    "codex_abort": {
+      "assignments": 1,
+      "attempts": 0,
+      "calls": 0,
+      "error": "IntegrityError",
+      "probe": true,
+      "status": "QUEUED",
+      "turns": 1
+    },
+    "codex_collision": {
+      "assignments": 0,
+      "attempts": 0,
+      "calls": 0,
+      "error": "OperationalError",
+      "probe": false,
+      "status": "QUEUED",
+      "tick_ms": 3002.04,
+      "turns": 0
+    },
+    "kimi_abort": {
+      "assignments": 1,
+      "attempts": 0,
+      "calls": 0,
+      "error": "IntegrityError",
+      "probe": true,
+      "status": "QUEUED",
+      "turns": 1
+    },
+    "kimi_collision": {
+      "assignments": 0,
+      "attempts": 0,
+      "calls": 0,
+      "error": "OperationalError",
+      "probe": false,
+      "status": "QUEUED",
+      "tick_ms": 3001.61,
+      "turns": 0
+    }
+  },
+  "after": [
+    {
+      "codex_abort": {
+        "assignments": 0,
+        "attempts": 0,
+        "calls": 0,
+        "error": "IntegrityError",
+        "probe": false,
+        "status": "QUEUED",
+        "turns": 0
+      },
+      "codex_collision": {
+        "assignments": 1,
+        "attempts": 1,
+        "calls": 1,
+        "error": null,
+        "probe": false,
+        "status": "COMPLETED",
+        "tick_ms": 15.21,
+        "turns": 1
+      },
+      "kimi_abort": {
+        "assignments": 0,
+        "attempts": 0,
+        "calls": 0,
+        "error": "IntegrityError",
+        "probe": false,
+        "status": "QUEUED",
+        "turns": 0
+      },
+      "kimi_collision": {
+        "assignments": 1,
+        "attempts": 1,
+        "calls": 1,
+        "error": null,
+        "probe": false,
+        "status": "COMPLETED",
+        "tick_ms": 15.84,
+        "turns": 1
+      }
+    },
+    {
+      "codex_abort": {
+        "assignments": 0,
+        "attempts": 0,
+        "calls": 0,
+        "error": "IntegrityError",
+        "probe": false,
+        "status": "QUEUED",
+        "turns": 0
+      },
+      "codex_collision": {
+        "assignments": 1,
+        "attempts": 1,
+        "calls": 1,
+        "error": null,
+        "probe": false,
+        "status": "COMPLETED",
+        "tick_ms": 15.22,
+        "turns": 1
+      },
+      "kimi_abort": {
+        "assignments": 0,
+        "attempts": 0,
+        "calls": 0,
+        "error": "IntegrityError",
+        "probe": false,
+        "status": "QUEUED",
+        "turns": 0
+      },
+      "kimi_collision": {
+        "assignments": 1,
+        "attempts": 1,
+        "calls": 1,
+        "error": null,
+        "probe": false,
+        "status": "COMPLETED",
+        "tick_ms": 15.46,
+        "turns": 1
+      }
+    },
+    {
+      "codex_abort": {
+        "assignments": 0,
+        "attempts": 0,
+        "calls": 0,
+        "error": "IntegrityError",
+        "probe": false,
+        "status": "QUEUED",
+        "turns": 0
+      },
+      "codex_collision": {
+        "assignments": 1,
+        "attempts": 1,
+        "calls": 1,
+        "error": null,
+        "probe": false,
+        "status": "COMPLETED",
+        "tick_ms": 15.17,
+        "turns": 1
+      },
+      "kimi_abort": {
+        "assignments": 0,
+        "attempts": 0,
+        "calls": 0,
+        "error": "IntegrityError",
+        "probe": false,
+        "status": "QUEUED",
+        "turns": 0
+      },
+      "kimi_collision": {
+        "assignments": 1,
+        "attempts": 1,
+        "calls": 1,
+        "error": null,
+        "probe": false,
+        "status": "COMPLETED",
+        "tick_ms": 15.28,
+        "turns": 1
+      }
+    }
+  ]
+}

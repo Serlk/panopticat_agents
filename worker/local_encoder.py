@@ -1,4 +1,4 @@
-"""Single-use NPU encoder. Start only via the private systemd socket."""
+"""One authenticated connection per activation. Start only via the private systemd socket."""
 
 import base64
 import hashlib
@@ -6,11 +6,13 @@ import http.client
 import json
 import math
 import os
+import re
 import select
 import socket
 import struct
 import subprocess
 import time
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 # FastFlowLM/Embedding-Gemma-300M-NPU2, verified before each load.
@@ -134,9 +136,11 @@ def classify(titles, values):
     return {"labels": labels, "pairs": sorted(pairs, key=lambda x: -x[2])[:12]}
 
 
-def infer(titles, client):
-    memory = isinstance(titles, dict)
+@contextmanager
+def model(client):
     verify(ROOT / "models/models/Embedding-Gemma-300M-NPU2")
+    if select.select([client], [], [], 0)[0]:
+        raise ValueError("disconnected")
     proc = subprocess.Popen(
         [
             "/usr/bin/flm",
@@ -155,42 +159,7 @@ def infer(titles, client):
         stderr=subprocess.DEVNULL,
     )
     try:
-        texts = (
-            titles["inputs"]
-            if memory
-            else titles + [s for group in EXAMPLES.values() for s in group]
-        )
-        values = []
-        start = time.monotonic()
-        while True:
-            try:
-                values.extend(vectors(texts[:8], proc, client, memory))
-                break
-            except ConnectionRefusedError:
-                if time.monotonic() - start > 40:
-                    raise
-                time.sleep(0.15)
-        if not any(
-            os.path.realpath(f) == "/dev/accel/accel0"
-            for f in Path(f"/proc/{proc.pid}/fd").iterdir()
-        ):
-            raise ValueError("no accelerator")
-        for idx in range(8, len(texts), 8):
-            values.extend(vectors(texts[idx : idx + 8], proc, client, memory))
-        if memory:
-            packed = []
-            for row in values:
-                part = row[:256]
-                norm = math.hypot(*part)
-                if not norm or not math.isfinite(norm):
-                    raise ValueError("invalid vector")
-                packed.append(
-                    base64.b64encode(
-                        struct.pack("<256f", *(x / norm for x in part))
-                    ).decode("ascii")
-                )
-            return {"revision": REVISION, "vectors": packed}
-        return classify(titles, values)
+        yield proc
     finally:
         if proc.poll() is None:
             proc.terminate()
@@ -201,18 +170,77 @@ def infer(titles, client):
                 proc.wait()
 
 
-def receive(client):
+def infer(titles, client):
+    with model(client) as proc:
+        return evaluate(titles, client, proc)
+
+
+def evaluate(titles, client, proc):
+    memory = isinstance(titles, dict)
+    texts = (
+        titles["inputs"]
+        if memory
+        else titles + [s for group in EXAMPLES.values() for s in group]
+    )
+    values = []
+    start = time.monotonic()
+    while True:
+        try:
+            values.extend(vectors(texts[:8], proc, client, memory))
+            break
+        except ConnectionRefusedError:
+            if time.monotonic() - start > 40:
+                raise
+            time.sleep(0.15)
+    if not any(
+        os.path.realpath(f) == "/dev/accel/accel0"
+        for f in Path(f"/proc/{proc.pid}/fd").iterdir()
+    ):
+        raise ValueError("no accelerator")
+    for idx in range(8, len(texts), 8):
+        values.extend(vectors(texts[idx : idx + 8], proc, client, memory))
+    if memory:
+        packed = []
+        for row in values:
+            part = row[:256]
+            norm = math.hypot(*part)
+            if not norm or not math.isfinite(norm):
+                raise ValueError("invalid vector")
+            packed.append(
+                base64.b64encode(
+                    struct.pack("<256f", *(x / norm for x in part))
+                ).decode("ascii")
+            )
+        return {"revision": REVISION, "vectors": packed}
+    return classify(titles, values)
+
+
+def receive(client, reader=None):
     peer = struct.unpack(
         "3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
     )
     if peer[1] != os.getuid():
         raise ValueError("wrong user")
     client.settimeout(4)
-    line = client.makefile("rb").readline(65537)
+    if reader is not None:
+        return frame(reader)
+    with client.makefile("rb") as stream:
+        return frame(stream)
+
+
+def frame(reader):
+    line = reader.readline(65537)
     if len(line) > 65536 or not line.endswith(b"\n"):
         raise ValueError("input limit")
     titles = json.loads(line)
     if isinstance(titles, dict):
+        if (
+            set(titles) == {"op", "nonce"}
+            and titles["op"] in ("barrier-v1", "warm-v1", "close-v1")
+            and isinstance(titles["nonce"], str)
+            and re.fullmatch(r"[a-f0-9]{32}", titles["nonce"])
+        ):
+            return titles
         rows = titles.get("inputs")
         if not (
             set(titles) == {"op", "inputs"}
@@ -243,6 +271,62 @@ def receive(client):
     return titles
 
 
+def send(client, result):
+    client.sendall(json.dumps(result, allow_nan=False).encode() + b"\n")
+
+
+def session(client, cgroup, reader, nonce):
+    """Stop-and-wait frames. Only the final idle receipt releases the device."""
+    client.settimeout(16)
+    send(client, {"ready": nonce})
+    deadline = time.monotonic() + 80
+    with ExitStack() as stack:
+        proc = None
+        count = 0
+        while True:
+            request = frame(reader)
+            if request == {"op": "close-v1", "nonce": nonce}:
+                break
+            if (
+                not isinstance(request, dict)
+                or request["op"] != "memory-v1"
+                or count >= 8
+                or time.monotonic() >= deadline
+            ):
+                raise ValueError("invalid warm request")
+            if proc is None:
+                proc = stack.enter_context(model(client))
+            result = evaluate(request, client, proc)
+            count += 1
+            result["peak"] = int((cgroup / "memory.peak").read_text())
+            send(client, {"batch": count, "result": result})
+    # The cgroup is private to this activation. Fail closed if there is
+    # a remaining runtime child or the process list cannot be verified.
+    if (cgroup / "cgroup.procs").read_text().split() != [str(os.getpid())]:
+        raise ValueError("encoder not drained")
+    send(client, {"idle": nonce, "batches": count})
+
+
+def process(client, cgroup):
+    with client.makefile("rb") as reader:
+        titles = receive(client, reader)
+        if isinstance(titles, dict):
+            if titles["op"] == "warm-v1":
+                session(client, cgroup, reader, titles["nonce"])
+                return
+            if titles["op"] == "close-v1":
+                raise ValueError("unexpected close")
+
+    if isinstance(titles, dict) and titles["op"] == "barrier-v1":
+        # Socket activation uses one connection, Accept=no. By this accept the
+        # previous unit has exited and its process group has been collected.
+        result = {"idle": titles["nonce"]}
+    else:
+        result = infer(titles, client)
+        result["peak"] = int((cgroup / "memory.peak").read_text())
+    send(client, result)
+
+
 def main():
     if (
         os.getuid() == 0
@@ -262,10 +346,7 @@ def main():
         listener.settimeout(5)
         with listener.accept()[0] as client:
             try:
-                titles = receive(client)
-                result = infer(titles, client)
-                result["peak"] = int((cgroup / "memory.peak").read_text())
-                client.sendall(json.dumps(result).encode() + b"\n")
+                process(client, cgroup)
             except (
                 OSError,
                 ValueError,
@@ -273,6 +354,8 @@ def main():
                 KeyError,
                 IndexError,
                 http.client.HTTPException,
+                RecursionError,
+                OverflowError,
             ):
                 # Private request contents and model errors stay out of the system journal.
                 return

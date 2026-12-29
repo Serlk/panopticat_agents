@@ -4,8 +4,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
-
-from worker import board, center, order, strata
+from worker import board, center, order, strata, workload_cost
 
 from .test_strata import grant
 from .test_system import e as e  # noqa: PLC0414
@@ -145,6 +144,7 @@ async def test_metadata_only(e):
         assert order.decide(e, d)["task"] == i
         await e.live[i]
     t = e.task(i)
+    assert workload_cost.source(t) == "TRIAGE"
     assert t["status"] == "COMPLETED" and t["local_only"]
     a.client.request.assert_awaited_once()
     body = a.client.request.await_args.args[1]

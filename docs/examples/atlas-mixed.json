@@ -1,0 +1,172 @@
+{
+  "schema": 1,
+  "encoder": "synthetic",
+  "transport": "ASGI in process",
+  "hardware_measurement": false,
+  "baseline": {
+    "seconds": 96,
+    "files_added_per_project": 256,
+    "synthetic_encoder_ms": 250.0,
+    "packets": {
+      "queries": 1,
+      "index": 0
+    },
+    "before": {
+      "demo": {
+        "files": 64,
+        "vectors": 0,
+        "pending": 194
+      },
+      "second": {
+        "files": 64,
+        "vectors": 0,
+        "pending": 194
+      },
+      "third": {
+        "files": 64,
+        "vectors": 0,
+        "pending": 194
+      }
+    },
+    "after": {
+      "demo": {
+        "files": 258,
+        "vectors": 0,
+        "pending": 0
+      },
+      "second": {
+        "files": 258,
+        "vectors": 0,
+        "pending": 0
+      },
+      "third": {
+        "files": 258,
+        "vectors": 0,
+        "pending": 0
+      }
+    },
+    "ms": {
+      "monitor": {
+        "n": 96,
+        "median": 5.45,
+        "p95": 8.87,
+        "max": 10.41
+      },
+      "heartbeat": {
+        "n": 192,
+        "median": 1.77,
+        "p95": 3.97,
+        "max": 5.83
+      },
+      "text": {
+        "n": 14,
+        "median": 62.52,
+        "p95": 75.54,
+        "max": 75.54
+      },
+      "loop_gap": {
+        "n": 9485,
+        "median": 10.08,
+        "p95": 10.29,
+        "max": 16.89
+      },
+      "context": {
+        "n": 20,
+        "median": 39.23,
+        "p95": 43.46,
+        "max": 51.3
+      }
+    },
+    "cpu_seconds": 2.112,
+    "rss_kib": 105948,
+    "dashboard_updates": 12,
+    "all_progressed": false,
+    "context_modes": {
+      "CACHE": 20,
+      "NPU": 0
+    }
+  },
+  "revised": {
+    "seconds": 96,
+    "files_added_per_project": 256,
+    "synthetic_encoder_ms": 250.0,
+    "packets": {
+      "queries": 2,
+      "index": 5
+    },
+    "context_modes": {
+      "CACHE": 19,
+      "NPU": 1
+    },
+    "before": {
+      "demo": {
+        "files": 64,
+        "vectors": 0,
+        "pending": 194
+      },
+      "second": {
+        "files": 64,
+        "vectors": 0,
+        "pending": 194
+      },
+      "third": {
+        "files": 64,
+        "vectors": 0,
+        "pending": 194
+      }
+    },
+    "after": {
+      "demo": {
+        "files": 258,
+        "vectors": 48,
+        "pending": 0
+      },
+      "second": {
+        "files": 258,
+        "vectors": 48,
+        "pending": 0
+      },
+      "third": {
+        "files": 258,
+        "vectors": 24,
+        "pending": 0
+      }
+    },
+    "ms": {
+      "monitor": {
+        "n": 96,
+        "median": 5.41,
+        "p95": 8.31,
+        "max": 12.47
+      },
+      "heartbeat": {
+        "n": 192,
+        "median": 1.78,
+        "p95": 3.42,
+        "max": 5.38
+      },
+      "text": {
+        "n": 14,
+        "median": 63.97,
+        "p95": 69.32,
+        "max": 69.32
+      },
+      "context": {
+        "n": 20,
+        "median": 35.64,
+        "p95": 46.14,
+        "max": 301.57
+      },
+      "loop_gap": {
+        "n": 9490,
+        "median": 10.07,
+        "p95": 10.28,
+        "max": 14.23
+      }
+    },
+    "cpu_seconds": 2.099,
+    "rss_kib": 106564,
+    "dashboard_updates": 17,
+    "all_progressed": true
+  }
+}

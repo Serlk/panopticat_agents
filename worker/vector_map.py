@@ -11,6 +11,7 @@ from fastapi import HTTPException, Request
 from pydantic import Field
 
 from . import atlas, local_order, memory
+from . import index_versions as versions
 from .policy import Strict, require
 
 SAMPLE = 192
@@ -19,6 +20,7 @@ NEIGHBORS = 5
 
 class MapRequest(Strict):
     query: str = Field(default="", max_length=240)
+    generation: str | None = Field(default=None, pattern="^(original|[a-f0-9]{32})$")
 
 
 def component(matrix, previous):
@@ -46,6 +48,28 @@ def component(matrix, previous):
         if converged:
             break
     return max(0.0, math.sumprod(x, [math.sumprod(row, x) for row in matrix])), x
+
+
+def neighborhoods(points):
+    """Connected components of mutual top-3 positive neighbors, sample only."""
+    adjacency = [
+        {n["index"] for n in p["neighbors"][:3] if n["cosine"] > 0} for p in points
+    ]
+    visited = set()
+    for i in range(len(points)):
+        if i in visited:
+            continue
+        members = set()
+        todo = [i]
+        while todo:
+            k = todo.pop()
+            if k not in members:
+                members.add(k)
+                todo.extend(j for j in adjacency[k] if k in adjacency[j])
+        visited.update(members)
+        if len(members) > 1:
+            for k in members:
+                points[k]["cluster"] = i + 1
 
 
 def project(records, query=None):
@@ -91,11 +115,42 @@ def project(records, query=None):
                 ],
             }
         )
+    neighborhoods(points[:n])
     explained = min(1, sum(lam for lam, _ in axes) / total) if total > 1e-10 else 0
     return points, round(explained, 5)
 
 
-def snapshot(root, pid, stamp, revision, query):
+def resolve(db, pid, stamp, revision, generation):
+    epoch, active = versions.alias(db, pid)
+    generation_id = generation or active
+    choices = [active]
+    t = versions.trial(db, pid)
+    if (
+        t
+        and t["pin"] == stamp
+        and t["revision"] == revision
+        and t["space"] == versions.space()
+        and t["state"] in ("READY", "EVALUATED", "ACTIVE", "ROLLED_BACK")
+    ):
+        choices.append(t["parent"] if t["state"] == "ACTIVE" else t["id"])
+    require(generation_id in choices, "generation unavailable")
+    return epoch, active, generation_id, choices, t
+
+
+def available(db, pid, stamp, revision, generation):
+    _, active, selected, _, t = resolve(db, pid, stamp, revision, generation)
+    if selected == active:
+        query = (
+            "SELECT 1 FROM rag_units WHERE project=? AND length(vector)=1024 LIMIT 1"
+        )
+    elif selected == t["parent"]:
+        query = "SELECT 1 FROM atlas_variant WHERE project=? AND length(original)=1024 LIMIT 1"
+    else:
+        query = "SELECT 1 FROM atlas_variant WHERE project=? AND length(proposal)=1024 LIMIT 1"
+    return db.execute(query, (pid,)).fetchone() is not None
+
+
+def snapshot(root, pid, stamp, revision, query, generation=None):
     """Bounded memory. Include the closest documents across the entire encoded set."""
     uri = (root / "state.sqlite").as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as db:
@@ -110,8 +165,22 @@ def snapshot(root, pid, stamp, revision, query):
             ).fetchone(),
             "index changed",
         )
+        epoch, active, generation_id, choices, t = resolve(
+            db, pid, stamp, revision, generation
+        )
+        source = "rag_units"
+        if generation_id != active:
+            require(
+                versions.checksum(db, pid, t, complete=True)
+                == (t["baseline"], t["candidate"]),
+                "trial changed",
+            )
+            column = "original" if generation_id == t["parent"] else "proposal"
+            source = f"""(SELECT u.project,u.path,u.seq,u.kind,u.symbol,u.line,u.last,v.{column} AS vector
+                        FROM rag_units u JOIN atlas_variant v USING(project,path,seq,digest))"""
         total, encoded = db.execute(
-            "SELECT count(*), count(*) FILTER(WHERE length(vector)=1024) FROM rag_units WHERE project=?",
+            f"""SELECT count(*),count(*) FILTER(WHERE length(vector)=1024)
+              FROM {source} WHERE project=?""",
             (pid,),
         ).fetchone()
         count = min(SAMPLE, encoded)
@@ -120,7 +189,7 @@ def snapshot(root, pid, stamp, revision, query):
         nearest = []
         for i, row in enumerate(
             db.execute(
-                """SELECT path,kind,symbol,line,last AS end_line,vector FROM rag_units
+                f"""SELECT path,kind,symbol,line,last AS end_line,vector FROM {source}
                 WHERE project=? AND length(vector)=1024 ORDER BY path,seq""",
                 (pid,),
             )
@@ -146,6 +215,10 @@ def snapshot(root, pid, stamp, revision, query):
             selected[i] = (r, v)
     points, explained = project([selected[i] for i in sorted(selected)], query)
     return {
+        "generation": generation_id,
+        "active": active,
+        "choices": choices,
+        "epoch": epoch,
         "total": total,
         "encoded": encoded,
         "points": points,
@@ -153,17 +226,25 @@ def snapshot(root, pid, stamp, revision, query):
     }
 
 
-async def view(e, pid, query):
+async def view(e, pid, query, generation=None):
     require(not getattr(e, "mapping", False), "map busy")
     e.mapping = True
     try:
-        if not e.cfg.agent_rag:
+        if not e.cfg.agent_rag or not memory.embedding_profiles.compatible(e):
             return {"status": "DISABLED"}
-        pin, _, git, _ = memory.scope(e, pid, False)
+        from . import folder_index
+
+        public = pid
+        folder_index.key(pid)
+        if folder_index.available(e, pid):
+            pid = folder_index.key(pid)
+        pin, _, git, _ = folder_index.source(e, pid, False)
         rev = await memory.bounded_read(memory.head, git)
         if not atlas.fresh(e, pid, pin, rev):
             return {"status": "PENDING"}
+        epoch = atlas.epoch(e, pid)
         vector = None
+        cached = False
         if query:
             require(memory.safe(query), "unsafe query")
             if (
@@ -172,29 +253,34 @@ async def view(e, pid, query):
                 or e.options()["paused"]
             ):
                 return {"status": "OFFLINE"}
-            if not e.db.execute(
-                "SELECT 1 FROM rag_units WHERE project=? AND length(vector)=1024 LIMIT 1",
-                (pid,),
-            ).fetchone():
-                return {"status": "PENDING"}
-            atlas.interactive(e)
             await atlas.validate(e, pid, pin, rev)
+            require(epoch == atlas.epoch(e, pid), "index switched")
+            if not available(e.db, pid, atlas.fingerprint(pin), rev, generation):
+                return {"status": "PENDING"}
             try:
                 async with asyncio.timeout(18):
-                    (blob,) = await memory.embed([{"task": "query", "text": query}])
+                    (blob,), cached = await memory.cached_embed(
+                        e, pid, pin, rev, query, [], scope="panel"
+                    )
                 vector = memory.unpack(blob)
             except atlas.ERRORS:
                 return {"status": "OFFLINE"}
         report = await memory.bounded_read(
-            snapshot, e.root, pid, atlas.fingerprint(pin), rev, vector
+            snapshot, e.root, pid, atlas.fingerprint(pin), rev, vector, generation
         )
         await atlas.validate(e, pid, pin, rev)
-        require(atlas.fresh(e, pid, pin, rev), "index changed")
+        require(
+            epoch == report["epoch"] == atlas.epoch(e, pid)
+            and memory.embedding_profiles.compatible(e)
+            and atlas.fresh(e, pid, pin, rev),
+            "index changed",
+        )
         return {
-            "project": pid,
+            "project": public,
             "revision": rev,
             "status": "OK",
             "dimensions": 256,
+            "mode": ("CACHE" if cached else "NPU") if query else "STORED",
             **report,
         }
     finally:
@@ -206,9 +292,31 @@ def mount(app, e, auth, config):
     async def vector_map(pid: str, body: MapRequest, r: Request):
         auth.check(r, True)
         config()
+        started = time.monotonic()
         try:
-            result = await view(e, pid, body.query.strip())
+            result = await view(e, pid, body.query.strip(), body.generation)
         except atlas.ERRORS:
             raise HTTPException(409, "Unavailable or changed project") from None
         auth.check(r, True)
+        if (
+            body.query.strip()
+            and result["status"] == "OK"
+            and result["generation"] == result["active"]
+        ):
+            from . import query_stats
+
+            query_stats.record(
+                e,
+                pid,
+                "map",
+                "search",
+                body.query,
+                {
+                    "mode": result.get("mode", "NPU"),
+                    "untrusted_matches": result["points"][-1]["neighbors"]
+                    if result.get("points")
+                    else [],
+                },
+                started,
+            )
         return result

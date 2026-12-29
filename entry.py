@@ -27,6 +27,26 @@ elif sys.argv[1:2] == ["pair"]:
         )
     )
     print("Paired")
+elif sys.argv[1:2] == ["skill-share"]:
+    del sys.argv[1]
+    from worker.skill_share import main
+
+    main()
+elif sys.argv[1:2] == ["skill-review"]:
+    del sys.argv[1]
+    from worker.skill_review import main
+
+    main()
+elif sys.argv[1:2] == ["extension"]:
+    del sys.argv[1]
+    from worker.lab_factory import main
+
+    main()
+elif sys.argv[1:2] == ["plugin-sdk"]:
+    del sys.argv[1]
+    from worker.lab_plugins import main
+
+    main()
 elif sys.argv[1:2] == ["agent"]:
     del sys.argv[1]
     from worker.command import main

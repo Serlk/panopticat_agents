@@ -1,12 +1,25 @@
 """Management is available only through the paired control plane and local terminal."""
 
+import asyncio
+import sqlite3
+
 from fastapi import HTTPException, Request
 from pydantic import Field
 
-from . import adapters, profiles, providers, runtime, strata_mode
+from . import (
+    adapters,
+    delivery,
+    profiles,
+    providers,
+    runtime,
+    strata_lease,
+    strata_mode,
+    usage,
+)
 from .engine import Job
 from .events import public
 from .policy import Strict, require
+from .store import WriterBusy, immediate_writer
 
 
 class Action(Strict):
@@ -59,6 +72,14 @@ def snapshot(e, pid=None, include_jobs=True):
                 models=a.models(e.cfg),
                 capabilities=sorted(a.capabilities),
                 roles=a.roles,
+                **(
+                    {
+                        "auto_diagnostics": r.read("p100/automatic").get("enabled")
+                        is True
+                    }
+                    if key == "p100"
+                    else {}
+                ),
                 pool=a.pool,
                 breaker=pool["state"],
                 reason=providers.ERRORS.get(pool["reason"], pool["reason"]),
@@ -66,6 +87,7 @@ def snapshot(e, pid=None, include_jobs=True):
                 auth=(
                     "AUTH_REQUIRED"
                     if pool["reason"] == "auth"
+                    or (key == "strata" and a.health == "AUTH_REQUIRED")
                     else "OBSERVED"
                     if state.get("last_success")
                     else health
@@ -77,6 +99,7 @@ def snapshot(e, pid=None, include_jobs=True):
                     and (not pid or a.consulting == pid)
                 ),
                 active_sessions=sum(bool(j.get("sid")) for j in running),
+                delivery_counts=delivery.counts(attempts),
                 completed=sum(
                     bool(x.get("end")) and x.get("failed") == False for x in attempts
                 ),
@@ -89,6 +112,7 @@ def snapshot(e, pid=None, include_jobs=True):
                         "queued": sum(
                             j.get("provider") == "strata"
                             and j["status"] in {"QUEUED", providers.WAIT}
+                            and not delivery.ambiguous(j)
                             for j in jobs
                         ),
                     }
@@ -137,8 +161,11 @@ def snapshot(e, pid=None, include_jobs=True):
                 "reason": j.get("reason"),
                 "revision": j.get("result_revision"),
                 "base_revision": j["base_revision"],
+                "rollback": j.get("rollback"),
+                "pending_rollback": j.get("pending_rollback"),
                 "changed": list(map(public, j.get("changed", []))),
-                "attempts": j.get("attempts", []),
+                **delivery.status(j),
+                "attempts": [usage.attempt_view(x) for x in j.get("attempts", [])],
                 "reviewer": j.get("decision", {}).get("reviewer"),
                 "tests": [{"exit": x["exit"]} for x in j["tests"][-3:]],
                 "approval": j.get("approval"),
@@ -162,7 +189,7 @@ def snapshot(e, pid=None, include_jobs=True):
     }
 
 
-async def perform(e, x):
+async def perform(e, x, *, authorize=None):
     r = e.providers
     action = x.action
     out = {"ok": True, "message": "OK"}
@@ -207,10 +234,26 @@ async def perform(e, x):
         elif action == "test":
             ctx = runtime.job_context.set((e, x.task_id))
             try:
-                result = await e.test(x.task_id)
+                result = await e.test(x.task_id, authorize=authorize)
             finally:
                 runtime.job_context.reset(ctx)
-            out.update(message="exit " + str(result["exit"]))
+            # A test doesn't select a lead. The durable event is already
+            # committed, only notify provider views that display test results.
+            e.event.set()
+            await e.notify_test(
+                "PROVIDER_CHANGED",
+                source="control",
+                payload={"action": action, "provider": key},
+            )
+            if authorize:
+                authorize()
+            current = e.task(x.task_id)
+            require(
+                not e.archived(current["project"])
+                and current["result_revision"] == result["revision"],
+                "test scope changed",
+            )
+            return out | {"message": "exit " + str(result["exit"])}
         else:
             require(x.notes.strip() or action == "accept_plan", "review notes required")
             e.feedback(
@@ -230,22 +273,33 @@ async def perform(e, x):
     else:
         require(key in r.adapters, "unknown provider")
         a = r.adapters[key]
-        active = bool(getattr(a, "consulting", None)) or any(
-            j["owner"] == key and j["status"] == "RUNNING" for j in e.all()
+        from . import strata_lease
+
+        active = (
+            (key == "strata" and strata_lease.blocked(e))
+            or bool(getattr(a, "consulting", None))
+            or any(j["owner"] == key and j["status"] == "RUNNING" for j in e.all())
         )
         state = "provider/" + key
         if action == "auth":
             out.update(message=a.auth())
         elif action == "probe":
+            if key == "p100":
+                await a.status()
             if key == "strata":
                 from . import strata
 
                 await strata.refresh(e, force=True)
-            out.update(message=a.probe(e.cfg))
+            out.update(
+                message="AUTH_REQUIRED"
+                if key == "strata" and a.health == "AUTH_REQUIRED"
+                else a.probe(e.cfg)
+            )
         elif action == "enable":
             require(
                 a.supported and a.billing in ("local", "subscription"), "UNSUPPORTED"
             )
+            require(key != "p100" or a.probe(e.cfg) == "READY", "P100 guard not ready")
             r.save(state, enabled=True, paused=False, draining=False)
         elif action == "disable":
             require(not active, "drain first")
@@ -269,7 +323,10 @@ async def perform(e, x):
                 and (-5 <= x.value <= 5 if action == "priority" else 1 <= x.value <= 8),
                 "invalid limit",
             )
-            require(key != "strata" or action != "limit" or x.value == 1, "single slot")
+            require(
+                key not in ("strata", "p100") or action != "limit" or x.value == 1,
+                "single slot",
+            )
             r.save(state, **{action: x.value})
         else:
             raise ValueError("unknown control")
@@ -298,17 +355,51 @@ def mount(app, e, auth, config):
                 "controller unavailable",
             )
             return a.node.submit(x)
+        except strata_mode.StorageUnavailable as exc:
+            raise HTTPException(503, "mode storage unavailable") from exc
         except (ValueError, OSError) as exc:
-            e.emit(
-                "STRATA_MODE",
-                source="control",
-                payload={
-                    "mode": x.mode,
-                    "operation_id": x.operation_id,
-                    "state": "REFUSED",
-                },
-            )
+            with strata_lease.defer_write(e), immediate_writer(e):
+                e.emit(
+                    "STRATA_MODE_REFUSED",
+                    source="control",
+                    payload={"mode": x.mode, "operation_id": x.operation_id},
+                )
             raise HTTPException(409, "mode request refused") from exc
+
+    rating_slots = asyncio.Semaphore(2)
+
+    @app.get("/api/providers/ratings/{pid}")
+    async def ratings(pid: str, r: Request):
+        from . import monitor_history, routing_scope
+
+        def access():
+            if auth.check(r)["role"] != "control":
+                raise HTTPException(403, "control required")
+            config()
+            e.assert_current()
+            return routing_scope.permissions(e, pid)
+
+        try:
+            async with rating_slots:
+                before = access()
+                result = await monitor_history.offload(
+                    routing_scope.report, e.cfg, pid, before
+                )
+                require(access() == before, "changed permission")
+                return result
+        except (
+            ValueError,
+            TypeError,
+            AttributeError,
+            RuntimeError,
+            KeyError,
+            OSError,
+            sqlite3.Error,
+            OverflowError,
+            RecursionError,
+            IndexError,
+        ):
+            raise HTTPException(409, "Unavailable ratings") from None
 
     @app.get("/api/providers")
     async def get(r: Request):
@@ -329,12 +420,23 @@ def mount(app, e, auth, config):
                     and x.expected_updated == item["updated"],
                     "stale task",
                 )
-            return await perform(e, x)
+
+            def authorize():
+                auth.check(r, True)
+                config()
+
+            return await perform(e, x, authorize=authorize)
+        except (WriterBusy, runtime.Failure) as exc:
+            raise HTTPException(503, "operation not confirmed") from exc
         except (ValueError, KeyError, OSError) as exc:
-            e.emit(
-                "POLICY_WARNING",
-                source="control",
-                level="warning",
-                payload={"action": "provider_request"},
-            )
+            try:
+                with immediate_writer(e):
+                    e.emit(
+                        "POLICY_WARNING",
+                        source="control",
+                        level="warning",
+                        payload={"action": "provider_request"},
+                    )
+            except WriterBusy:
+                raise HTTPException(503, "database busy") from None
             raise HTTPException(409, "request refused") from exc

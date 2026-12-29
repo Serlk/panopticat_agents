@@ -3,17 +3,19 @@
 import hashlib
 import os
 import re
+import stat
 import tomllib
 
 from . import profiles as pf
-from . import toolset, trees
+from . import skill_graph, toolset, trees
 from .events import public
 from .policy import ROOT, SENSITIVE_PATTERN, require
 
 
-def catalog_path(e, p, scope, name):
+def _document(e, p, scope, name):
     require(
         re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.+-]{0,62}", name)
+        and name not in p.skill_policy.forbidden
         and name not in pf.GLOBAL
         and not name.startswith("kimi-"),
         "reserved skill",
@@ -26,18 +28,60 @@ def catalog_path(e, p, scope, name):
     if scope == "kimi":
         possible.append(ROOT / "skills/kimi" / name)
     present = [d / "SKILL.md" for d in possible if (d / "SKILL.md").exists()]
-    require(len(present) == 1, "unknown or ambiguous skill")
-    f = present[0]
-    require(
-        f.resolve() == f
-        and f.is_file()
-        and f.stat().st_nlink == 1
-        and f.stat().st_size <= 16384
-        and f.stat().st_uid in {0, os.getuid()}
-        and not f.stat().st_mode & 0o022,
-        "unsafe skill",
-    )
-    body = f.read_bytes()
+    # A common document is invisible until the operator explicitly pins
+    # its exact version under this project's own private scope.
+    ref = possible[0] / "COMMON.sha256"
+    if ref.exists() or ref.is_symlink():
+        require(
+            not present and name in getattr(p.skills, scope), "ambiguous common skill"
+        )
+        pin = _read_regular(ref).strip()
+        require(re.fullmatch(rb"[0-9a-f]{64}", pin), "invalid common skill pin")
+        f = local / "common" / scope / name / "SKILL.md"
+        body = _read_regular(f)
+        require(
+            hashlib.sha256(body).hexdigest().encode() == pin, "common skill changed"
+        )
+    else:
+        require(len(present) == 1, "unknown or ambiguous skill")
+        f = present[0]
+        body = _read_regular(f)
+    return f, body, skill_description(body, scope, name)
+
+
+def _read_regular(f):
+    require(f.resolve() == f and f.is_file(), "unsafe skill")
+    # Check and read the same regular file. Never follow a replaced path component.
+    parent = os.open(f.anchor, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        for directory in f.parts[1:-1]:
+            child = os.open(
+                directory, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=parent
+            )
+            os.close(parent)
+            parent = child
+        fd = os.open(f.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    finally:
+        os.close(parent)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        require(
+            stat.S_ISREG(info.st_mode)
+            and info.st_nlink == 1
+            and info.st_size <= 16384
+            and info.st_uid in {0, os.getuid()}
+            and not info.st_mode & 0o022,
+            "unsafe skill",
+        )
+        body = stream.read(16385)
+        require(
+            len(body) == info.st_size and os.fstat(fd).st_ctime_ns == info.st_ctime_ns,
+            "skill changed",
+        )
+    return body
+
+
+def skill_description(body, scope, name):
     require(not SENSITIVE_PATTERN.search(body), "unsafe skill")
     text = body.decode()
     match = re.match(r"^---\nname: ([\w.+-]+)\ndescription: ([^\n]+)\n---\n", text)
@@ -52,10 +96,14 @@ def catalog_path(e, p, scope, name):
             ),
             "recursive skill",
         )
-    return f
+    return match[2]
 
 
-def skill_catalog(e, p):
+def catalog_path(e, p, scope, name):
+    return _document(e, p, scope, name)[0]
+
+
+def catalog(e, p):
     tpl = pf.templates()[p.project_type]
     core = {pf.SKILLS[k] for k in tpl.categories if k in pf.SKILLS} | {
         "task-report",
@@ -67,28 +115,61 @@ def skill_catalog(e, p):
         "shared": list(p.skills.shared),
         "kimi": sorted(core | set(p.skills.kimi)),
     }
-    names = set()
+    scopes = {}
     for scope, group in enabled.items():
         for name in group:
-            require(name not in names, "conflicting skill name")
-            names.add(name)
-            catalog_path(e, p, scope, name)
-    enabled["codex"] += pf.GLOBAL
-    return enabled
+            require(
+                name not in scopes
+                and name not in pf.GLOBAL
+                and not name.startswith("kimi-"),
+                "conflicting skill name",
+            )
+            scopes[name] = scope
+    skill_graph.validate(p.skill_policy, scopes)
+    entries = {}
+    for name, scope in scopes.items():
+        if name not in p.skill_policy.forbidden:
+            path, raw, description = _document(e, p, scope, name)
+            base = e.root / "profile-skills"
+            origin = (
+                "common"
+                if path.is_relative_to(base / "common")
+                else "project"
+                if path.is_relative_to(base / "projects")
+                else "type"
+                if path.is_relative_to(base / "types")
+                else "builtin"
+            )
+            entries[name] = skill_graph.Entry(
+                scope, hashlib.sha256(raw).hexdigest(), len(raw), description, origin
+            )
+    return skill_graph.Catalog(p.skill_policy, entries, scopes)
+
+
+def skill_catalog(e, p):
+    return catalog(e, p).names()
 
 
 def selected(e, p, category, extra=(), agent="kimi"):
-    catalog = skill_catalog(e, p)
-    relevant = {pf.SKILLS.get(category), "task-report", "review-feedback", *extra}
-    if agent == "codex":
-        relevant.update(pf.GLOBAL)
-    selected = {}
-    for scope in (agent, "shared"):
-        for name in catalog[scope]:
-            if name in relevant and name not in pf.GLOBAL:
-                path = catalog_path(e, p, scope, name)
-                selected[name] = hashlib.sha256(path.read_bytes()).hexdigest()
-    return selected
+    group, _ = scoped_bundle(e, p, catalog(e, p), category, extra, agent)
+    return group.hashes
+
+
+def scoped_bundle(e, p, index, category, extra, agent, *, revision=None):
+    """Apply a release only to an already selected, otherwise permitted bundle."""
+    from . import skill_release
+
+    base = index.bundle(category, extra, agent)
+    if base.blocked or base.missing or not base.hashes:
+        return base, None
+    active = skill_release.resolve(e, p, category, agent, index, revision=revision)
+    if not active or active.name not in base.hashes:
+        return base, None
+    group = active.apply(index).bundle(category, extra, agent)
+    if group.blocked or group.missing or group.hashes.keys() != base.hashes.keys():
+        # A longer optional description must never displace required instructions.
+        return base, None
+    return group, active
 
 
 def selection(profile, agent):
@@ -100,38 +181,101 @@ def selection(profile, agent):
     return {}
 
 
-def matches_selection(e, p, profile, agent):
-    """Only this provider's frozen selection is relevant to admission."""
-    expected = selection(profile, agent)
-    if not set(profile.get("required_skills", ())) <= expected.keys():
-        return False
-    if not expected:
-        return True
-    current = selected(
-        e, p, profile["category"], profile.get("required_skills", ()), agent
+def prerequisites(p, hashes):
+    return {dep for name in hashes for dep in p.skill_policy.requires.get(name, ())}
+
+
+def required_reads(profile, agent):
+    return set(profile["required_skills"]).union(
+        profile.get("skill_reads", {}).get(agent, ())
     )
-    return all(current.get(k) == digest for k, digest in expected.items())
+
+
+def matches_selection(e, p, profile, agent, *, checked_revision=None):
+    """Only this provider's frozen selection is relevant to admission."""
+    if agent not in ("codex", "kimi"):
+        return not profile.get("required_skills")
+    if agent in profile.get("skill_blocks", {}):
+        return False
+    expected = selection(profile, agent)
+    required = set(profile.get("required_skills", ()))
+    if not required <= expected.keys():
+        return False
+    if not expected and not p.skill_policy.model_fields_set:
+        return True
+    # A previously optional file becoming mandatory needs a new inspection
+    # contract, even if its digest is already in this provider's frozen set.
+    if not set(skill_graph.closure(p.skill_policy, required)) <= required:
+        return False
+    if not set(skill_graph.closure(p.skill_policy, expected)) <= expected.keys():
+        return False
+    index = catalog(e, p)
+    if pin := profile.get("skill_versions", {}).get(agent):
+        from . import atlas, skill_release
+
+        try:
+            active = skill_release.resolve(
+                e,
+                p,
+                profile["category"],
+                agent,
+                index,
+                pin=pin,
+                revision=checked_revision,
+            )
+            require(active.name in expected, "version not selected")
+            index = active.apply(index)
+        except atlas.ERRORS:
+            return False
+    current = index.bundle(profile["category"], required, agent)
+    return (
+        not current.blocked
+        and not current.missing
+        and current.hashes == expected
+        and prerequisites(p, expected) <= required_reads(profile, agent)
+    )
+
+
+def _verified(e, p, hashes, agent):
+    for name, digest in hashes.items():
+        require(agent in ("codex", "kimi"), "unsupported skill provider")
+        path, raw, _ = _document(
+            e, p, "shared" if name in p.skills.shared else agent, name
+        )
+        require(hashlib.sha256(raw).hexdigest() == digest, "skill changed")
+        yield name, path, raw
 
 
 def skill_files(e, p, hashes, agent="kimi"):
-    result = {}
-    for name, digest in hashes.items():
-        require(agent in ("codex", "kimi"), "unsupported skill provider")
-        f = catalog_path(e, p, "shared" if name in p.skills.shared else agent, name)
-        require(hashlib.sha256(f.read_bytes()).hexdigest() == digest, "skill changed")
-        result[name] = f
+    return {name: path for name, path, _ in _verified(e, p, hashes, agent)}
+
+
+def verified_text(e, p, hashes, agent, *, category=None, pin=None):
+    """A pinned description may replace only the matched, verified instruction."""
+    order = tuple(hashes)
+    active = None
+    if pin:
+        from . import skill_release
+
+        active = skill_release.resolve(e, p, category, agent, catalog(e, p), pin=pin)
+        require(hashes.get(active.name) == active.entry.digest, "wrong skill version")
+        hashes = {name: d for name, d in hashes.items() if name != active.name}
+    result = {name: raw.decode() for name, _, raw in _verified(e, p, hashes, agent)}
+    if active:
+        result[active.name] = active.content.decode()
+        return {k: result[k] for k in order}
     return result
 
 
-def verified_text(e, p, hashes, agent):
-    """Return only the exact bytes that passed the frozen digest check."""
-    files = skill_files(e, p, hashes, agent)
-    bodies = {}
-    for name, file in files.items():
-        raw = file.read_bytes()
-        require(hashlib.sha256(raw).hexdigest() == hashes[name], "skill changed")
-        bodies[name] = raw.decode()
-    return bodies
+def frozen_text(e, p, profile, agent):
+    return verified_text(
+        e,
+        p,
+        selection(profile, agent),
+        agent,
+        category=profile.get("category"),
+        pin=profile.get("skill_versions", {}).get(agent),
+    )
 
 
 def tools(names):
@@ -188,6 +332,9 @@ def knowledge(e, p, query="", validate=False):
     )[:64]
     missing = [k for k in p.knowledge if k not in entries]
     hits = []
+    partial = []
+    folded = query.casefold()
+    anchor = re.compile(r"(?<!\w)" + re.escape(folded) + r"(?!\w)") if query else None
     invalid = []
     for k in docs if query or validate else []:
         if k not in entries:
@@ -198,16 +345,24 @@ def knowledge(e, p, query="", validate=False):
                 invalid.append(k)
             if query:
                 for n, line in enumerate(text.splitlines(), 1):
-                    if query.casefold() in line.casefold():
-                        hits.append(
+                    body = line.casefold()
+                    if folded not in body:
+                        continue
+                    full = anchor.search(body)
+                    target = hits if full else partial
+                    if len(target) < 8:
+                        target.append(
                             {
                                 "path": public(k),
                                 "line": n,
                                 "excerpt": public(line)[:180],
+                                "match": "whole" if full else "substring",
+                                "verified_document": k in p.knowledge
+                                and revision == p.verified_revision,
                             }
                         )
-                        if len(hits) >= 8:
-                            break
+                    if len(hits) >= 8:
+                        break
         except (ValueError, OSError):
             invalid.append(k)
         if len(hits) >= 8:
@@ -219,7 +374,7 @@ def knowledge(e, p, query="", validate=False):
         "revision": revision,
         "verified_revision": p.verified_revision,
         "stale": revision != p.verified_revision,
-        "untrusted_matches": hits,
+        "untrusted_matches": hits or partial,
     }
 
 

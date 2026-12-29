@@ -246,9 +246,13 @@ async def test_inherited_safe_trial(e):
             and t["status"] == "COMPLETED"
             and t["owner"] == "strata"
         )
-        with patch.object(e, "all", return_value=[dict(t, status="CANCELLED")]):
+        assert supervision.local_route(e, j, shared=True) == "TRIAL_PENDING"
+        for fields in ({"status": "CANCELLED"}, {"cleaned": True}):
+            e.db.execute(
+                "UPDATE jobs SET body=? WHERE id=?", (json.dumps(t | fields), i)
+            )
             assert supervision.local_route(e, j, shared=True) == "TRIAL"
-        with patch.object(e, "all", return_value=[dict(t, cleaned=True)]):
-            assert supervision.local_route(e, j, shared=True) == "TRIAL"
+        e.db.execute("UPDATE jobs SET body=? WHERE id=?", (json.dumps(t), i))
+        assert supervision.local_route(e, j, shared=True) == "TRIAL_PENDING"
         e.cfg.default_mode = "SAFE"
         assert supervision.local_route(e, j, shared=True) == "PROJECT_POLICY"

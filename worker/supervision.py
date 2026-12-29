@@ -1,12 +1,26 @@
 """Small, auditable routing samples and read-only, revision-bound second opinions."""
 
+import asyncio
 import hashlib
 import json
 import re
+import sqlite3
+import tempfile
+import threading
 import time
 from collections import defaultdict
+from contextlib import ExitStack, closing
+from itertools import chain
 
-from . import cloud, discovery, profiles, routing, trees
+from . import (
+    cloud,
+    discovery,
+    profiles,
+    retained_analysis,
+    routing,
+    routing_scope,
+    trees,
+)
 from .policy import SENSITIVE_PATTERN, require
 
 WINDOW = 10
@@ -58,6 +72,7 @@ def rate(e, task, version, value):
         t = e.task(task)
         require(assessable(t) and version == stamp(t), "stale result")
         t["operator_rating"] = {"stamp": version, "value": value, "at": time.time()}
+        retained_analysis.seal(t)
         e.save(t)
         e.emit("OPERATOR_RATING", t, source="local", payload={"value": value})
 
@@ -272,12 +287,12 @@ def automatic(e, t, p):
     )
 
 
-def adjust(e, t, p, jobs, candidates):
+def adjust(e, t, p, jobs, candidates, *, observation=None):
     if not automatic(e, t, p) or len(candidates) < 2:
         return None
     samples = scores(jobs)
     by_name = {name: samples.get(key(t, name), {}) for _, name in candidates}
-    selected = min(candidates)[1]
+    baseline = selected = min(candidates)[1]
     if (
         by_name.get("kimi", {}).get("ready")
         and not by_name.get("codex", {}).get("ready")
@@ -291,10 +306,13 @@ def adjust(e, t, p, jobs, candidates):
             if not by_name[x[1]].get("recent_failure")
             and not by_name[x[1]].get("concern")
         ]
-        if not eligible:
-            return None
-        selected = min(eligible)[1]
-    else:
+        if eligible:
+            selected = min(eligible)[1]
+    if observation is not None and not t.get("attempts"):
+        from . import route_shadow
+
+        route_shadow.observe(observation, t, candidates, by_name, selected, jobs)
+    if selected == baseline:
         return None
     row = by_name[selected]
     return (
@@ -338,13 +356,17 @@ def local_state(e, pid, *, shared=False):
     health = a.probe(e.cfg)
     if health not in {"CONFIGURED", "ON_DEMAND"}:
         return health
-    if any(t["owner"] == "strata" and t["status"] == "RUNNING" for t in e.all()):
+    if any(t["owner"] == "strata" for t in e.running_jobs()):
         return "BUSY"
     return "AVAILABLE" if r.usable(a, on_demand=True) else "PROVIDER_UNAVAILABLE"
 
 
 def local_route(e, j, *, shared=False):
     """Only small reads can graduate from a bounded trial into normal AUTO."""
+    from .strata_profiles import QWEN
+
+    if e.cfg.strata.model != QWEN:
+        return "TASK_UNSUITABLE"
     if not (
         j.provider == "auto"
         and j.kind in READ
@@ -403,7 +425,14 @@ def local_route(e, j, *, shared=False):
         != "SUPPORTED"
     ):
         return "TASK_UNSUITABLE"
-    jobs = e.all()
+    try:
+        access = e.read_project(pid, shared=shared)
+    except (OSError, ValueError, RuntimeError, KeyError):
+        return "ACCESS_DENIED"
+    scope = routing_scope.current(e, pid, shared=shared, access=access)
+    if not scope or not scope.read_pin:
+        return "ACCESS_DENIED"
+    jobs = e.strata_jobs(scope, category)
     group = (pid, category, j.role, j.kind, "strata")
     sample = scores(jobs).get(group, {})
     if sample.get("ready"):
@@ -460,7 +489,8 @@ def check_analysis(e, source, link):
     pid = source["project"]
     project = e.project(pid)
     require(
-        eligibility(source) == "PENDING"
+        routing_scope.for_task(e, source, e.task_project(source))
+        and eligibility(source) == "PENDING"
         and link["analysis"] == analysis_stamp(source)
         and link["policy"] == trees.digest(sorted(project.exclude))
         and str(project.root) == source["root"]
@@ -505,7 +535,8 @@ def reconcile(e, review):
     ):
         return
     with e.lock(link["source"]), e.transaction():
-        if e.task(review["task_id"]) != review:
+        e.assert_current()
+        if not _enabled(e) or e.task(review["task_id"]) != review:
             return
         source = current(e, review)
         if rating(source) is not None:
@@ -517,6 +548,11 @@ def reconcile(e, review):
             "value": review["analysis_verdict"],
             "at": attempt["end"],
         }
+        if source.get("read_contract") and review["analysis_verdict"] == 1:
+            from .read_reuse import proof
+
+            source["read_proof"] = proof(source, review)
+        retained_analysis.seal(source, review)
         e.save(source)
         e.emit(
             "ANALYSIS_RATED",
@@ -526,9 +562,23 @@ def reconcile(e, review):
         )
 
 
+def _source(e, link, project):
+    key = link["source"]
+    source = e.task(key)
+    require(
+        source["task_id"] == key
+        and source["project"] == project
+        and e.db.execute(
+            "SELECT 1 FROM jobs WHERE id=? AND project=?", (key, project)
+        ).fetchone(),
+        "invalid review source",
+    )
+    return source
+
+
 def current(e, t):
     link = t["advisory"]
-    source = e.task(link["source"])
+    source = _source(e, link, t["project"])
     if link.get("analysis"):
         check_analysis(e, source, link)
         require(
@@ -542,6 +592,8 @@ def current(e, t):
         and t["owner"] == "codex"
         and t["kind"] == "analyze"
         and source["project"] == t["project"]
+        and routing_scope.for_task(e, source, e.task_project(source))
+        and routing_scope.for_task(e, t, e.task_project(t))
         and source["base_revision"] == t["base_revision"] == link["base"]
         and source["branch"] == t["branch"] == link["branch"]
         and source["result_revision"] == link["digest"]
@@ -594,87 +646,355 @@ def prepare(e, t, cfg):
     )
 
 
-def tick(e):
-    if not e.daemon or not e.cfg.codex_supervision:
-        return
-    opts = e.options()
-    jobs = e.all()
+def _code(t):
+    return (
+        t["status"] == "REVIEW_PENDING"
+        and t["phase"] == "task"
+        and t.get("authors") == ["kimi"]
+        and not t.get("cleaned")
+        and not t.get("local_only")
+    )
+
+
+def _read(t):
+    return assessable(t) and not rating(t) and eligibility(t) == "PENDING"
+
+
+def _link(t, analysis, policy):
+    link = {
+        "source": t["task_id"],
+        "digest": t["result_revision"],
+        "base": t["base_revision"],
+        "branch": t["branch"],
+    }
+    if analysis:
+        if t.get("read_contract"):
+            link["closed_read"] = t["read_contract"]["key"]
+        link.update(analysis=analysis_stamp(t), policy=policy)
+    return link
+
+
+def _request_id(link):
+    return hashlib.sha256(trees.pack(["codex-advisory-v1", link])).hexdigest()[:32]
+
+
+def _already_requested(e, pid, req):
+    return (
+        e.db.execute(
+            "SELECT 1 FROM dispatch_requests WHERE project=? AND request_id=?",
+            (pid, req),
+        ).fetchone()
+        is not None
+    )
+
+
+_HANDLE_BUFFER = 256 * 1024
+
+
+class _Handles:
+    """Sequential candidates, independent of the lifetime of the WAL snapshot."""
+
+    def __init__(self, stack, reader):
+        self.reader = reader
+        self.stream = stack.enter_context(
+            tempfile.SpooledTemporaryFile(  # noqa: SIM115 - ExitStack owns it through cancellation
+                max_size=_HANDLE_BUFFER, dir=reader.root
+            )
+        )
+        self.size = 0
+        self.checked = _HANDLE_BUFFER
+
+    def append(self, key):
+        # Only the two identities and a version hash. Never spool job bodies.
+        line = json.dumps(key).encode() + b"\n"
+        self.size += len(line)
+        if self.size > self.checked:
+            self.reader.assert_current()
+            # First rollover copies the in-memory prefix too.
+            extra = self.size if self.checked == _HANDLE_BUFFER else len(line)
+            self.reader.check_scratch_space(extra + _HANDLE_BUFFER)
+            self.checked = self.size + _HANDLE_BUFFER
+        self.stream.write(line)
+
+    def finish(self):
+        # Detect a buffered write failure before applying even the first receipt.
+        self.stream.flush()
+        require(self.stream.tell() == self.size, "incomplete supervision scan")
+        self.stream.seek(0)
+        return (json.loads(line) for line in self.stream)
+
+
+def _scan(cfg, stack, stop=None, receipts_only=False):
+    """One read-only WAL snapshot. Hand back handles, never job bodies."""
+    from . import lab_release
+    from .store import SUPERVISION_ROWS, Store
+
+    pending = False
+    reader = Store(cfg, read_only=True)
+    with closing(reader.db), lab_release.snapshot(reader):
+        receipts, code, reads = (_Handles(stack, reader) for _ in range(3))
+        if stop:
+            reader.db.set_progress_handler(stop.is_set, 4000)
+        for _, ident, project, raw in reader.db.execute(SUPERVISION_ROWS):
+            if stop and stop.is_set():
+                break
+            t = json.loads(raw)
+            require(
+                isinstance(t, dict)
+                and isinstance(t.get("status"), str)
+                and t.get("task_id") == ident
+                and t.get("project") == project,
+                "invalid supervision record",
+            )
+            link = t.get("advisory") or {}
+            if link.get("analysis") and t.get("analysis_verdict") in (-1, 1):
+                row = reader.db.execute(
+                    "SELECT body FROM jobs WHERE id=? AND project=?",
+                    (link["source"], project),
+                ).fetchone()
+                if row:
+                    source = json.loads(row[0])
+                    if (
+                        source.get("task_id") == link["source"]
+                        and source.get("project") == project
+                        and not rating(source)
+                        and analysis_stamp(source) == link["analysis"]
+                    ):
+                        receipts.append((ident, project, _version(t)))
+            if t["status"] == "REVIEW_PENDING" and t.get("authors") == ["kimi"]:
+                pending = True
+            analysis = t["status"] == "COMPLETED" and _read(t)
+            if not analysis and not _code(t):
+                continue
+            # A matching grant must also have this policy. This is only
+            # a negative filter. Admission always checks the live policy.
+            link = _link(t, analysis, t.get("history_policy"))
+            # Even a busy scan validates candidate structure before applying
+            # any receipts. Only skip dispatch lookups and candidate storage.
+            if receipts_only:
+                continue
+            req = _request_id(link)
+            if not _already_requested(reader, project, req):
+                targets = reads if analysis else code
+                targets.append((ident, project, _version(t)))
+    return receipts.finish(), code.finish(), reads.finish(), pending
+
+
+def _version(t):
+    # Collecting a result rewrites the row, but has no bearing on the review.
+    return trees.digest(
+        {k: v for k, v in t.items() if k not in ("updated", "collected")}
+    )
+
+
+def _current_row(e, key):
+    # Preserve snapshot order, but look up by stable identity after REPLACE.
+    ident, project, version = key
+    row = e.db.execute(
+        "SELECT body FROM jobs WHERE id=? AND project=?", (ident, project)
+    ).fetchone()
+    if not row:
+        return None
+    t = json.loads(row[0])
+    require(t["task_id"] == ident and t["project"] == project, "invalid job binding")
+    return t if _version(t) == version else None
+
+
+def _enabled(e):
+    return (
+        e.daemon
+        and e.cfg.codex_supervision
+        and not e.closing
+        and not e.options()["paused"]
+    )
+
+
+def _busy(e):
+    jobs = e.supervision_load()
+    if any(t.get("advisory") for t in jobs):
+        return "review"
+    active = [t for t in jobs if t["status"] == "RUNNING"]
+    if sum(t["owner"] == "codex" for t in active) >= e.providers.options("codex")[
+        "limit"
+    ] or len(active) >= (e.options()["parallel"] or e.cfg.max_parallel_tasks):
+        return "capacity"
+    return None
+
+
+def check_admission(e, project, link, base, branch):
+    """Recheck the live source and global exclusion under the submission writer."""
+    e.assert_current()
+    require(e.db.in_transaction and _enabled(e) and not _busy(e), "review unavailable")
+    source = _source(e, link, project)
+    e.providers.check_reviewer(source, "codex")
+    require(
+        source["branch"] == link["branch"] == branch
+        and source["base_revision"] == link["base"] == base
+        and source["result_revision"] == link["digest"]
+        and profiles.stored(e, project)[1].lifecycle_stage not in ("PAUSED", "ARCHIVED")
+        and routing_scope.for_task(e, source, e.task_project(source))
+        and e.providers.data_allowed(source, "codex"),
+        "stale source",
+    )
+    if link.get("analysis"):
+        require(
+            _read(source) and _link(source, True, source["history_policy"]) == link,
+            "stale analysis",
+        )
+    else:
+        require(_code(source), "stale review")
+
+
+def _begin(e):
+    if not e.daemon or not e.cfg.codex_supervision or e.closing:
+        return False
     e.supervision_tick = time.time()
-    e.supervision_state = "paused" if opts["paused"] else "observing"
-    if not opts["paused"]:
-        by_id = {x["task_id"]: x for x in jobs}
-        for review in jobs:
-            link = review.get("advisory") or {}
-            source = by_id.get(link.get("source"))
-            if (
-                link.get("analysis")
-                and source
-                and not rating(source)
-                and analysis_stamp(source) == link["analysis"]
-            ):
-                try:
-                    reconcile(e, review)
-                except (ValueError, OSError, RuntimeError, KeyError):
-                    e.supervision_state = "waiting"
-    if opts["paused"] or any(
-        t.get("advisory")
-        and t["status"] in ("QUEUED", "RUNNING", "WAITING_FOR_PROVIDER")
-        for t in jobs
-    ):
+    if e.options()["paused"]:
+        e.supervision_state = "paused"
+        return False
+    e.assert_current()
+    return True
+
+
+def _advance(e, actions, *, sliced=False):
+    from .store import contended, no_wait
+
+    deadline = time.monotonic() + 0.008
+    try:
+        with no_wait(e):
+            e.assert_current()
+            for _ in actions:
+                if sliced and time.monotonic() >= deadline:
+                    return True
+    except sqlite3.OperationalError as exc:
+        if not contended(exc):
+            raise
+        # The next pass must acquire a new snapshot and revalidate the source.
+        e.supervision_state = "waiting"
+    return False
+
+
+def tick(e):
+    """Single synchronous pass for direct callers."""
+    if not _begin(e):
         return
-    if sum(
-        x["status"] == "RUNNING" and x["owner"] == "codex" for x in jobs
-    ) >= e.providers.options("codex")["limit"] or sum(
-        x["status"] == "RUNNING" for x in jobs
-    ) >= (opts["parallel"] or e.cfg.max_parallel_tasks):
-        if any(
-            t["status"] == "REVIEW_PENDING" and t.get("authors") == ["kimi"]
-            for t in jobs
+    modes = (True, False) if _busy(e) else (False,)
+    for limited in modes:
+        with ExitStack() as stack:
+            work = _scan(e.cfg, stack, receipts_only=limited)
+            if limited and _enabled(e) and not _busy(e):
+                continue
+            _advance(e, _apply(e, work))
+            return
+
+
+async def tick_async(e):
+    from .monitor_history import offload
+
+    if not _begin(e):
+        return
+    stop = threading.Event()
+    # offload drains a cancelled reader before this owner closes its streams.
+    modes = (True, False) if _busy(e) else (False,)
+    for limited in modes:
+        with ExitStack() as stack:
+            try:
+                work = await offload(_scan, e.cfg, stack, stop, limited, cancel=stop)
+            except MemoryError as exc:
+                # The read-only phase has no effects to recover. Let watch
+                # defer this pass without cancelling unrelated worker monitors.
+                raise RuntimeError("supervision allocation failed") from exc
+            # If a slot freed up during validation, do one full pass now.
+            # Nothing has been applied yet. Never loop under churn.
+            if limited and _enabled(e) and not _busy(e):
+                continue
+            actions = _apply(e, work)
+            while _advance(e, actions, sliced=True):
+                await asyncio.sleep(0)
+            return
+
+
+async def watch(e):
+    """One serialized pass per interval, without delaying worker heartbeats."""
+    from . import rag_advisor
+    from .store import no_wait
+
+    while not e.closing:
+        try:
+            await tick_async(e)
+            if not e.closing:
+                with no_wait(e):
+                    rag_advisor.tick(e)
+        except (
+            ValueError,
+            OSError,
+            RuntimeError,
+            KeyError,
+            TypeError,
+            AttributeError,
+            sqlite3.Error,
         ):
+            if e.db.in_transaction:
+                raise
+            e.supervision_state = "error"
+        await asyncio.sleep(PERIOD)
+
+
+def _apply(e, work):
+    receipts, code, reads, pending = work
+    e.assert_current()
+    if not _enabled(e):
+        e.supervision_state = "paused"
+        return
+    e.supervision_state = "observing"
+    for key in receipts:
+        yield
+        if not _enabled(e):
+            e.supervision_state = "paused"
+            return
+        review = _current_row(e, key)
+        if review and (review.get("advisory") or {}).get("analysis"):
+            try:
+                reconcile(e, review)
+            except (ValueError, OSError, RuntimeError, KeyError):
+                e.supervision_state = "waiting"
+    busy = _busy(e)
+    if busy:
+        if busy == "capacity" and pending:
             e.supervision_state = "waiting"
         return
     from .engine import Job
 
-    for t in sorted(jobs, key=lambda t: t["status"] != "REVIEW_PENDING"):
+    for key in chain(code, reads):
+        yield
+        if not _enabled(e):
+            e.supervision_state = "paused"
+            return
+        t = _current_row(e, key)
+        if not t:
+            continue
         analysis = assessable(t)
         if analysis:
             if rating(t) or eligibility(t) != "PENDING":
                 continue
-        elif not (
-            t["status"] == "REVIEW_PENDING"
-            and t["phase"] == "task"
-            and t.get("authors") == ["kimi"]
-            and not t.get("cleaned")
-            and not t.get("local_only")
-        ):
+        elif not _code(t):
             continue
         pid = t["project"]
-        link = {
-            "source": t["task_id"],
-            "digest": t["result_revision"],
-            "base": t["base_revision"],
-            "branch": t["branch"],
-        }
-        if analysis:
-            try:
-                link.update(
-                    analysis=analysis_stamp(t),
-                    policy=trees.digest(sorted(e.project(pid).exclude)),
-                )
-            except (ValueError, KeyError, OSError):
-                continue
-        req = hashlib.sha256(trees.pack(["codex-advisory-v1", link])).hexdigest()[:32]
-        if e.db.execute(
-            "SELECT 1 FROM dispatch_requests WHERE project=? AND request_id=?",
-            (pid, req),
-        ).fetchone():
+        try:
+            policy = trees.digest(sorted(e.project(pid).exclude)) if analysis else None
+        except (ValueError, KeyError, OSError):
+            continue
+        link = _link(t, analysis, policy)
+        req = _request_id(link)
+        if _already_requested(e, pid, req):
             continue
         try:
             if profiles.stored(e, pid)[1].lifecycle_stage in ("PAUSED", "ARCHIVED"):
                 continue
             e.providers.check_reviewer(t, "codex")
             if not (
-                e.providers.data_allowed(t, "codex")
+                routing_scope.for_task(e, t, e.task_project(t))
+                and e.providers.data_allowed(t, "codex")
                 and e.providers.usable(e.providers.adapters["codex"])
                 and not routing.changed(e, t)
                 and (

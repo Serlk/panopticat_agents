@@ -1,0 +1,109 @@
+{
+  "schema": 2,
+  "transport": "FastMCP / context standard",
+  "concurrency": 2,
+  "queue": "native",
+  "backend": "NPU",
+  "model": "embed-gemma:300m",
+  "version": "2b760c65cc3841ff54a027e21391994efb2314bc",
+  "space": "ae2e918f0948c9cc82b502989c27a369895577aa50e43f58d29a868006d5bbb6",
+  "normalizer": "atlas-input-v1",
+  "pairs": [
+    {
+      "measure": {
+        "npu_packets": 2,
+        "modes": [
+          "NPU",
+          "NPU"
+        ],
+        "full_ms": [
+          2041.147,
+          4038.842
+        ],
+        "cache_ms": 26.894,
+        "busy": 0
+      },
+      "share": {
+        "npu_packets": 1,
+        "modes": [
+          "NPU",
+          "SHARED"
+        ],
+        "full_ms": [
+          2018.786,
+          2019.06
+        ],
+        "cache_ms": 31.544,
+        "busy": 0
+      }
+    },
+    {
+      "share": {
+        "npu_packets": 1,
+        "modes": [
+          "NPU",
+          "SHARED"
+        ],
+        "full_ms": [
+          2014.376,
+          2014.653
+        ],
+        "cache_ms": 31.791,
+        "busy": 0
+      },
+      "measure": {
+        "npu_packets": 2,
+        "modes": [
+          "NPU",
+          "NPU"
+        ],
+        "full_ms": [
+          2014.033,
+          3990.02
+        ],
+        "cache_ms": 31.99,
+        "busy": 0
+      }
+    },
+    {
+      "measure": {
+        "npu_packets": 2,
+        "modes": [
+          "NPU",
+          "NPU"
+        ],
+        "full_ms": [
+          2000.645,
+          3935.893
+        ],
+        "cache_ms": 30.024,
+        "busy": 0
+      },
+      "share": {
+        "npu_packets": 1,
+        "modes": [
+          "NPU",
+          "SHARED"
+        ],
+        "full_ms": [
+          2102.938,
+          2103.536
+        ],
+        "cache_ms": 29.29,
+        "busy": 0
+      }
+    }
+  ],
+  "capacity_changed": false,
+  "corpus": "e304c12aedc485704d2c8991e69fba9775444ad57bbed23dcf32bfebf71b15dd",
+  "revision": "4d46de9e3681b809580312497a99628695454b87",
+  "index": "structure-v1:memory-v3:256:2b760c65cc3841ff54a027e21391994efb2314bc",
+  "epoch": 0,
+  "status": "verified",
+  "client_peak_bytes": 86859776,
+  "npu_peak_bytes": 1069932544,
+  "peak_bound_bytes": 1156792320,
+  "npu_packets": 10,
+  "busy": 0,
+  "lease_wait_ms": 0
+}

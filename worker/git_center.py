@@ -643,7 +643,7 @@ class Catalog:
         # registers that same Git instance, a scoped request selects its view.
         return matches[0]
 
-    def record(self, key, status):
+    def record(self, key, status, binding=None):
         pid, repo_id = key
         values = {
             k: status[k]
@@ -665,13 +665,26 @@ class Catalog:
             "SELECT body FROM git_observations WHERE project=? AND repository=?", key
         ).fetchone()
         old = json.loads(row[0]) if row else None
-        if values == old:
+        previous = old.pop("history_binding", None) if old else None
+        if values == old and previous == binding:
             return
         self.engine.db.execute(
             "INSERT OR REPLACE INTO git_observations VALUES(?,?,?)",
-            (*key, json.dumps(values)),
+            (*key, json.dumps({**values, "history_binding": binding})),
         )
-        if old is None:
+        if old is None or values == old:
+            if binding and values["head"]:
+                self.engine.emit(
+                    "GIT_HEAD_OBSERVED",
+                    project=pid,
+                    source="git",
+                    payload={
+                        "repository_id": repo_id,
+                        "observation": True,
+                        "head": values["head"],
+                        "replay": {"binding": binding},
+                    },
+                )
             return
         events = ["REPOSITORY_STATUS_CHANGED"]
         if values["head"] != old["head"]:
@@ -700,7 +713,12 @@ class Catalog:
                 project=pid,
                 source="git",
                 level="warning" if event == "MERGE_CONFLICT_DETECTED" else "info",
-                payload={"repository_id": repo_id, "observation": True, **values},
+                payload={
+                    "repository_id": repo_id,
+                    "observation": True,
+                    **values,
+                    **({"replay": {"binding": binding}} if binding else {}),
+                },
             )
 
     async def invoke(self, key, repo, fn):
@@ -721,6 +739,9 @@ class Catalog:
             cached = self.statuses.get(key)
             if cached and time.monotonic() - cached[0] < CACHE_SECONDS:
                 return cached[1]
+            from .lab_replay import observation_binding
+
+            stamp = observation_binding(self.engine, *key)
             try:
                 status, files = await self.invoke(
                     key, repo, lambda git, _: read_status(git)
@@ -729,7 +750,13 @@ class Catalog:
                 status = unavailable(error)
                 files = []
             else:
-                self.record(key, status)
+                self.record(
+                    key,
+                    status,
+                    stamp
+                    if stamp and stamp == observation_binding(self.engine, *key)
+                    else None,
+                )
             item = (status, files)
             self.statuses[key] = (time.monotonic(), item)
             return item
@@ -749,6 +776,8 @@ class Catalog:
             "changed",
             "paths",
             "commit",
+            "rollback",
+            "pending_rollback",
             "approval",
             "tested",
             "provider",

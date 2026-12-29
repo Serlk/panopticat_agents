@@ -4,7 +4,6 @@ import json
 import os
 import sys
 
-from .engine import Engine, write
 from .policy import CONFIG, load, managed, require
 
 
@@ -42,6 +41,8 @@ def enrollment(e):
 
 
 def main():
+    from .engine import Engine, write
+
     os.umask(0o077)
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -49,6 +50,12 @@ def main():
         choices=[
             "strata-allow-registered",
             "strata-deny",
+            "p100-allow-registered",
+            "local-preview-verified",
+            "local-allow-verified",
+            "p100-deny",
+            "p100-auto-on",
+            "p100-auto-off",
             "confirm",
             "rollback",
             "allow",
@@ -60,18 +67,39 @@ def main():
     parser.add_argument("args", nargs="*")
     ns = parser.parse_args()
     e = Engine(load())
-    if ns.action == "strata-allow-registered":
+    if ns.action in ("local-preview-verified", "local-allow-verified"):
         from .strata_access import enroll
 
-        print(enroll(e))
+        for provider in ("strata", "p100"):
+            print(
+                provider,
+                enroll(
+                    e,
+                    provider,
+                    revalidate=True,
+                    preview=ns.action == "local-preview-verified",
+                ),
+            )
         return
-    if ns.action == "strata-deny":
+    if ns.action in ("p100-auto-on", "p100-auto-off"):
+        from .p100_auto import configure
+
+        print(configure(e, ns.action == "p100-auto-on"))
+        return
+    if ns.action in ("strata-allow-registered", "p100-allow-registered"):
+        from .strata_access import enroll
+
+        print(enroll(e, ns.action.split("-")[0]))
+        return
+    if ns.action in ("strata-deny", "p100-deny"):
         from .registry import current
 
         pid = current(e)
         require(pid, "unknown project")
-        e.providers.save("strata-root/" + pid, revoked=True)
-        e.emit("STRATA_READ_REVOKED", project=pid, source="local")
+        provider = ns.action.split("-")[0]
+        with e.transaction():
+            e.providers.save(provider + "-root/" + pid, revoked=True)
+            e.emit(provider.upper() + "_READ_REVOKED", project=pid, source="local")
         return
     if ns.action == "status":
         print(enrollment(e), e.availability())

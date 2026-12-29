@@ -1,0 +1,16 @@
+{
+  "schema_version": 2,
+  "api_version": 1,
+  "name": "test-cost",
+  "project": "demo",
+  "version": 1,
+  "kind": "dashboard",
+  "agent": "codex",
+  "category": "routine_implementation",
+  "rationale": "Group measured attempts with outcomes",
+  "capabilities": [
+    "attempts", "known_tokens", "measured_attempts",
+    "accepted", "outcome_samples", "tests_passed"
+  ],
+  "permissions": ["attempts.read", "evaluation.read"]
+}
